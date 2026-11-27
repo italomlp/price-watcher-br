@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Optional
+
+import httpx
+
+from price_watcher.config import Settings, YamlAppConfig
+from price_watcher.evaluator import AlertEvaluator
+from price_watcher.models import CheckStatus, Offer, WatchItem, WatchMode, utcnow
+from price_watcher.notifier import Notifier
+from price_watcher.providers.base import DomainLimiter, build_http_client
+from price_watcher.providers.direct_url import DirectUrlProvider
+from price_watcher.providers.mercadolivre_api import MercadoLivreApiProvider
+from price_watcher.providers.platform_catalogs import PlatformCatalogProvider
+from price_watcher.providers.searxng_discovery import SearXNGDiscoveryProvider
+from price_watcher.storage import Storage
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class WatchCheckSummary:
+    watch_id: int
+    status: CheckStatus
+    best_offer: Optional[Offer] = None
+    offers_count: int = 0
+    discovered_count: int = 0
+    alert_sent: bool = False
+    errors: list[str] = field(default_factory=list)
+
+
+class PriceWatchEngine:
+    """Orquestra busca gratuita (SearXNG + Catálogos JSON + ML API) e monitoramento direto de URLs."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        yaml_config: YamlAppConfig,
+        storage: Storage,
+        notifier: Optional[Notifier] = None,
+    ) -> None:
+        self.settings = settings
+        self.yaml_config = yaml_config
+        self.storage = storage
+        self.notifier = notifier or Notifier(settings)
+        self.evaluator = AlertEvaluator(storage)
+        self.limiter = DomainLimiter()
+
+        self.direct_url = DirectUrlProvider(
+            storage=storage,
+            domain_selectors=yaml_config.domain_selectors,
+            limiter=self.limiter,
+        )
+        self.searxng = SearXNGDiscoveryProvider(
+            searxng_url=settings.searxng_url,
+            priority_domains=yaml_config.priority_domains,
+            max_urls=settings.pw_max_discovered_urls_per_watch,
+        )
+        self.catalogs = PlatformCatalogProvider(
+            storage=storage,
+            stores=yaml_config.catalog_stores,
+            limiter=self.limiter,
+        )
+        self.ml_api = MercadoLivreApiProvider(settings=settings, storage=storage)
+
+    def needs_discovery(self, watch: WatchItem) -> bool:
+        if watch.mode != WatchMode.SEARCH or not self.settings.searxng_enabled:
+            return False
+        if watch.last_discovered_at is None:
+            return True
+        next_run = watch.last_discovered_at + timedelta(minutes=watch.discovery_interval_minutes)
+        return utcnow() >= next_run
+
+    async def check_watch(
+        self,
+        watch: WatchItem,
+        client: Optional[httpx.AsyncClient] = None,
+        force_discovery: bool = False,
+        respect_backoff: bool = True,
+    ) -> WatchCheckSummary:
+        owns_client = client is None
+        if client is None:
+            client = build_http_client(self.settings.pw_http_timeout_seconds)
+
+        try:
+            if watch.mode == WatchMode.URL:
+                return await self._check_url_watch(watch, client, respect_backoff=respect_backoff)
+            return await self._check_search_watch(
+                watch,
+                client,
+                force_discovery=force_discovery,
+                respect_backoff=respect_backoff,
+            )
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    async def _check_url_watch(
+        self,
+        watch: WatchItem,
+        client: httpx.AsyncClient,
+        respect_backoff: bool = True,
+    ) -> WatchCheckSummary:
+        res = await self.direct_url.fetch_url(
+            client, watch.query_or_url, respect_backoff=respect_backoff
+        )
+        errors = [res.error_message] if res.error_message else []
+        offers = res.offers
+
+        if offers:
+            offer = offers[0]
+            self.storage.record_snapshot(
+                watch_id=watch.id,
+                provider=offer.provider,
+                status=res.status,
+                price=offer.price,
+                store=offer.store,
+                title=offer.title,
+                url=offer.url,
+                in_stock=offer.in_stock,
+            )
+        else:
+            self.storage.record_snapshot(
+                watch_id=watch.id,
+                provider=res.provider,
+                status=res.status,
+                url=watch.query_or_url,
+                in_stock=False,
+                error_message=res.error_message,
+            )
+
+        decision = self.evaluator.evaluate(watch, offers)
+        best = decision.best_offer or (offers[0] if offers else None)
+        self.storage.update_watch_check_state(
+            watch_id=watch.id,
+            status=res.status,
+            price=best.price if best else None,
+            store=best.store if best else None,
+            url=best.url if best else None,
+            error=res.error_message,
+        )
+
+        alert_sent = False
+        if decision.should_alert and decision.best_offer and decision.message:
+            await self.notifier.send(
+                client,
+                message=decision.message,
+                title=f"Alerta: {watch.name}",
+                click_url=decision.best_offer.url,
+            )
+            self.storage.record_alert(
+                watch_id=watch.id,
+                alert_type="price_target",
+                message=decision.message,
+                price=decision.best_offer.price,
+                store=decision.best_offer.store,
+                url=decision.best_offer.url,
+            )
+            alert_sent = True
+
+        return WatchCheckSummary(
+            watch_id=watch.id,
+            status=res.status,
+            best_offer=decision.best_offer,
+            offers_count=len(offers),
+            alert_sent=alert_sent,
+            errors=errors,
+        )
+
+    async def _check_search_watch(
+        self,
+        watch: WatchItem,
+        client: httpx.AsyncClient,
+        force_discovery: bool = False,
+        respect_backoff: bool = True,
+    ) -> WatchCheckSummary:
+        all_offers: list[Offer] = []
+        errors: list[str] = []
+        discovered_count = 0
+        ran_discovery = False
+        had_blocked = False
+
+        # 1. API Oficial do Mercado Livre (gratuita se configurada)
+        if self.ml_api.enabled:
+            ml_res = await self.ml_api.search(client, watch.query_or_url, ean=watch.ean)
+            all_offers.extend(ml_res.offers)
+            if ml_res.error_message:
+                errors.append(ml_res.error_message)
+            if ml_res.status == CheckStatus.BLOCKED:
+                had_blocked = True
+
+        # 2. Catálogos JSON públicos (VTEX / Shopify / WooCommerce)
+        catalog_results = await self.catalogs.search_all(
+            client, watch.query_or_url, ean=watch.ean
+        )
+        for cat_res in catalog_results:
+            all_offers.extend(cat_res.offers)
+            if cat_res.error_message:
+                errors.append(cat_res.error_message)
+            if cat_res.status == CheckStatus.BLOCKED:
+                had_blocked = True
+
+        # 3. Descoberta via SearXNG local (em ritmo espaçado ou forçado)
+        if self.settings.searxng_enabled and (force_discovery or self.needs_discovery(watch)):
+            ran_discovery = True
+            sx_res = await self.searxng.discover(client, watch.query_or_url, ean=watch.ean)
+            if sx_res.error_message:
+                errors.append(sx_res.error_message)
+            all_offers.extend(sx_res.offers)
+            if watch.auto_track_discovered_urls:
+                for url, title in sx_res.discovered_urls:
+                    self.storage.upsert_discovered_url(watch.id, url, title=title)
+                    discovered_count += 1
+
+        # 4. Verifica diretamente as URLs descobertas ativas (a cada 10 min, custo zero)
+        tracked_urls = self.storage.list_discovered_urls(watch.id, only_enabled=True)
+        for item in tracked_urls[: self.settings.pw_max_discovered_urls_per_watch]:
+            url_res = await self.direct_url.fetch_url(
+                client, item.url, respect_backoff=respect_backoff
+            )
+            if url_res.offers:
+                offer = url_res.offers[0]
+                all_offers.append(offer)
+                self.storage.update_discovered_url_result(
+                    item.id, url_res.status, price=offer.price, title=offer.title
+                )
+            else:
+                self.storage.update_discovered_url_result(item.id, url_res.status)
+                if url_res.status == CheckStatus.BLOCKED:
+                    had_blocked = True
+                if url_res.error_message:
+                    errors.append(url_res.error_message)
+
+        decision = self.evaluator.evaluate(watch, all_offers)
+        best = decision.best_offer
+
+        if best is not None:
+            overall_status = CheckStatus.OK
+            self.storage.record_snapshot(
+                watch_id=watch.id,
+                provider=best.provider,
+                status=CheckStatus.OK,
+                price=best.price,
+                store=best.store,
+                title=best.title,
+                url=best.url,
+                in_stock=best.in_stock,
+            )
+        elif had_blocked and not all_offers:
+            overall_status = CheckStatus.BLOCKED
+            self.storage.record_snapshot(
+                watch_id=watch.id,
+                provider="search",
+                status=CheckStatus.BLOCKED,
+                in_stock=False,
+                error_message="; ".join(errors[:3]) if errors else "Fontes bloqueadas",
+            )
+        else:
+            overall_status = CheckStatus.NO_RESULTS
+            self.storage.record_snapshot(
+                watch_id=watch.id,
+                provider="search",
+                status=CheckStatus.NO_RESULTS,
+                in_stock=False,
+                error_message="; ".join(errors[:3]) if errors else None,
+            )
+
+        self.storage.update_watch_check_state(
+            watch_id=watch.id,
+            status=overall_status,
+            price=best.price if best else None,
+            store=best.store if best else None,
+            url=best.url if best else None,
+            error="; ".join(errors[:2]) if (errors and best is None) else None,
+            discovered=ran_discovery,
+        )
+
+        alert_sent = False
+        if decision.should_alert and decision.best_offer and decision.message:
+            await self.notifier.send(
+                client,
+                message=decision.message,
+                title=f"Alerta: {watch.name}",
+                click_url=decision.best_offer.url,
+            )
+            self.storage.record_alert(
+                watch_id=watch.id,
+                alert_type="price_target",
+                message=decision.message,
+                price=decision.best_offer.price,
+                store=decision.best_offer.store,
+                url=decision.best_offer.url,
+            )
+            alert_sent = True
+
+        return WatchCheckSummary(
+            watch_id=watch.id,
+            status=overall_status,
+            best_offer=best,
+            offers_count=len(all_offers),
+            discovered_count=discovered_count,
+            alert_sent=alert_sent,
+            errors=errors,
+        )
+
+    async def check_all_enabled(
+        self,
+        force_discovery: bool = False,
+        respect_backoff: bool = True,
+    ) -> list[WatchCheckSummary]:
+        watches = self.storage.list_watches(only_enabled=True)
+        summaries: list[WatchCheckSummary] = []
+        async with build_http_client(self.settings.pw_http_timeout_seconds) as client:
+            for w in watches:
+                try:
+                    summary = await self.check_watch(
+                        w,
+                        client=client,
+                        force_discovery=force_discovery,
+                        respect_backoff=respect_backoff,
+                    )
+                    summaries.append(summary)
+                except Exception as exc:
+                    logger.exception("Erro inesperado ao checar watch %s: %s", w.id, exc)
+        return summaries

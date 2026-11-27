@@ -1,0 +1,32 @@
+# Configuração mínima do SearXNG para uso interno (privado) na rede Docker do CasaOS
+use_default_settings: true
+
+general:
+  instance_name: "Price Watcher SearXNG"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  default_lang: "pt-BR"
+  formats:
+    - html
+    - json
+
+server:
+  # Troque esta chave por um valor aleatório se expor o SearXNG fora da rede Docker
+  secret_key: "price-watcher-br-local-only-change-me"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+engines:
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: qwant
+    disabled: true

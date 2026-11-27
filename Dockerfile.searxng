@@ -1,0 +1,8 @@
+FROM docker.io/searxng/searxng:latest
+
+LABEL org.opencontainers.image.title="Price Watcher SearXNG" \
+      org.opencontainers.image.description="SearXNG pré-configurado com API JSON (pt-BR) para o Price Watcher BR no CasaOS"
+
+COPY searxng/settings.yml /etc/searxng/settings.yml
+
+ENV SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml

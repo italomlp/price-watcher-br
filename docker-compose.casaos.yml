@@ -1,0 +1,127 @@
+# =========================================================================
+# Price Watcher BR — Instalação 100% pela UI do CasaOS (Zero SSH!)
+#
+# Como usar no CasaOS:
+#   1. No CasaOS: App Store -> Custom Install -> Import
+#   2. Cole este arquivo, clique em Submit
+#   3. Preencha TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID (ou ntfy/Discord) e clique em Install!
+# =========================================================================
+
+name: price-watcher-br
+
+services:
+  searxng:
+    image: ghcr.io/italomlp/price-watcher-searxng:latest
+    container_name: price-watcher-searxng
+    restart: unless-stopped
+    environment:
+      - TZ=America/Sao_Paulo
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    networks:
+      - price_watcher_net
+
+  price-watcher:
+    image: ghcr.io/italomlp/price-watcher-br:latest
+    container_name: price-watcher-br
+    restart: unless-stopped
+    depends_on:
+      - searxng
+    ports:
+      - target: 8095
+        published: "8095"
+        protocol: tcp
+    environment:
+      - PW_HOST=0.0.0.0
+      - PW_PORT=8095
+      - PW_DB_PATH=/data/prices.db
+      - PW_CONFIG_PATH=/config/config.yaml
+      - SEARXNG_URL=http://searxng:8080
+      - SEARXNG_ENABLED=true
+      - TZ=America/Sao_Paulo
+      - TELEGRAM_BOT_TOKEN=
+      - TELEGRAM_CHAT_ID=
+      - TELEGRAM_BOT_POLLING=true
+      - NTFY_URL=
+      - NTFY_TOPIC=
+      - DISCORD_WEBHOOK_URL=
+      - ML_ACCESS_TOKEN=
+    volumes:
+      - type: bind
+        source: /DATA/AppData/price-watcher-br/data
+        target: /data
+      - type: bind
+        source: /DATA/AppData/price-watcher-br/config
+        target: /config
+    networks:
+      - price_watcher_net
+    x-casaos:
+      ports:
+        - container: "8095"
+          description:
+            en_us: Web Dashboard & REST API
+            pt_br: Painel Web e API REST
+      volumes:
+        - container: /data
+          description:
+            en_us: SQLite price history database
+            pt_br: Banco SQLite com histórico de preços
+        - container: /config
+          description:
+            en_us: Store catalogs and selectors (config.yaml is created automatically)
+            pt_br: Catálogos de lojas e seletores (config.yaml criado automaticamente)
+      envs:
+        - container: TELEGRAM_BOT_TOKEN
+          description:
+            en_us: Telegram Bot Token from @BotFather
+            pt_br: Token do Bot criado no @BotFather
+        - container: TELEGRAM_CHAT_ID
+          description:
+            en_us: Your Telegram Chat ID (from @userinfobot)
+            pt_br: Seu Chat ID no Telegram (via @userinfobot)
+        - container: NTFY_URL
+          description:
+            en_us: Optional ntfy server URL (e.g. https://ntfy.sh)
+            pt_br: URL opcional do servidor ntfy (ex. https://ntfy.sh)
+        - container: NTFY_TOPIC
+          description:
+            en_us: Optional ntfy topic name
+            pt_br: Tópico opcional do ntfy
+        - container: DISCORD_WEBHOOK_URL
+          description:
+            en_us: Optional Discord webhook URL
+            pt_br: Webhook opcional do Discord
+        - container: ML_ACCESS_TOKEN
+          description:
+            en_us: Optional Mercado Livre official API token
+            pt_br: Token OAuth opcional da API oficial do Mercado Livre
+
+networks:
+  price_watcher_net:
+    driver: bridge
+
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: price-watcher
+  icon: https://raw.githubusercontent.com/italomlp/price-watcher-br/main/assets/icon.svg
+  description:
+    en_us: Zero-cost self-hosted price monitor for Brazilian e-commerce stores with SearXNG discovery and Telegram alerts.
+    pt_br: Monitor de preços 100% gratuito para lojas brasileiras com descoberta via SearXNG e alertas no Telegram.
+  tagline:
+    en_us: Brazilian E-Commerce Price Monitor (Zero Cost)
+    pt_br: Monitor de Preços BR (0 Custo)
+  developer: Self-Hosted
+  author: Self-Hosted
+  title:
+    en_us: Price Watcher BR
+    pt_br: Price Watcher BR
+  category: Utilities
+  port_map: "8095"
+  scheme: http
+  index: /

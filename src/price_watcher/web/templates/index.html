@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Price Watcher BR — Homelab</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --border: #273449;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #22c55e;
+      --accent-soft: rgba(34, 197, 94, 0.14);
+      --blue: #38bdf8;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1180px; margin: 0 auto; padding: 24px 18px 60px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    header h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
+    header p { margin: 2px 0 0; color: var(--muted); font-size: 0.9rem; }
+    .header-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    .grid-kpi {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+    .kpi-label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 1.7rem; font-weight: 700; margin-top: 4px; }
+    .kpi-sub { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+    .layout { display: grid; grid-template-columns: 360px 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+    h2 { margin: 0 0 14px; font-size: 1.05rem; }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin: 10px 0 4px; }
+    input, select {
+      width: 100%;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 0.92rem;
+    }
+    input:focus, select:focus { outline: 2px solid var(--blue); border-color: transparent; }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 8px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      transition: opacity 0.15s, background 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    button.primary { background: var(--accent); color: #052e16; border-color: transparent; }
+    button.secondary { background: rgba(56, 189, 248, 0.15); color: var(--blue); border-color: rgba(56, 189, 248, 0.3); }
+    button.danger { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border-color: rgba(239, 68, 68, 0.3); }
+    button.small { padding: 5px 9px; font-size: 0.78rem; }
+    .watch-list { display: flex; flex-direction: column; gap: 12px; }
+    .watch-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .watch-item.hit { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
+    .watch-top { display: flex; justify-content: space-between; align-items: start; gap: 12px; flex-wrap: wrap; }
+    .watch-title { font-weight: 700; font-size: 1rem; }
+    .watch-meta { font-size: 0.82rem; color: var(--muted); margin-top: 2px; word-break: break-all; }
+    .prices { display: flex; gap: 18px; flex-wrap: wrap; margin: 10px 0; align-items: baseline; }
+    .price-now { font-size: 1.3rem; font-weight: 700; color: var(--accent); }
+    .price-target { font-size: 0.9rem; color: var(--muted); }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge.ok { background: var(--accent-soft); color: var(--accent); }
+    .badge.blocked { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .badge.warn { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .badge.mode { background: rgba(56, 189, 248, 0.16); color: var(--blue); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .drawer {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 0.84rem;
+    }
+    .url-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.05);
+    }
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      background: var(--surface-2);
+      border: 1px solid var(--blue);
+      color: var(--text);
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-size: 0.88rem;
+      display: none;
+      max-width: 360px;
+      z-index: 99;
+    }
+    .health-list { margin-top: 14px; font-size: 0.82rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Price Watcher BR</h1>
+        <p>Monitor de preços 100% gratuito para CasaOS — SearXNG + Catálogos JSON + URLs diretas</p>
+      </div>
+      <div class="header-actions">
+        <button class="secondary" onclick="testNotification()">Testar Notificação</button>
+        <button onclick="refreshAll()">Atualizar</button>
+      </div>
+    </header>
+
+    <section class="grid-kpi">
+      <div class="card">
+        <div class="kpi-label">Monitoramentos Ativos</div>
+        <div class="kpi-value" id="kpi-active">-</div>
+        <div class="kpi-sub" id="kpi-total">Total: -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Abaixo do Alvo</div>
+        <div class="kpi-value" style="color: var(--accent)" id="kpi-hit">-</div>
+        <div class="kpi-sub">Ofertas prontas para comprar</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Motores 0 Custo</div>
+        <div class="kpi-value" style="font-size: 1.05rem; margin-top: 8px;" id="kpi-providers">-</div>
+        <div class="kpi-sub" id="kpi-notifiers">Alertas: -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Saúde dos Domínios</div>
+        <div class="kpi-value" style="font-size: 1.05rem; margin-top: 8px;" id="kpi-health">-</div>
+        <div class="kpi-sub">Backoff automático em 403/429</div>
+      </div>
+    </section>
+
+    <section class="layout">
+      <div class="card">
+        <h2>Novo Monitoramento</h2>
+        <form id="watch-form" onsubmit="createWatch(event)">
+          <label for="mode">Modo</label>
+          <select id="mode" onchange="toggleModeFields()">
+            <option value="search">Busca por Nome ou Código (EAN/Modelo)</option>
+            <option value="url">URL Direta de Produto</option>
+          </select>
+
+          <label for="name">Nome do Alerta</label>
+          <input id="name" required placeholder="Ex.: PlayStation 5 Slim 1TB" />
+
+          <label for="query_or_url" id="query-label">Termo de busca ou modelo</label>
+          <input id="query_or_url" required placeholder="Ex.: PlayStation 5 Slim Digital 1TB" />
+
+          <div id="search-only-fields">
+            <label for="ean">Código EAN / GTIN (opcional — ótimo para VTEX e ML)</label>
+            <input id="ean" placeholder="Ex.: 0711719577294" />
+
+            <div class="row-2">
+              <div>
+                <label for="min_price">Preço mínimo (R$) — evita acessórios</label>
+                <input id="min_price" type="number" step="0.01" placeholder="Ex.: 2200" />
+              </div>
+              <div>
+                <label for="target_price_s">Preço alvo (R$)</label>
+                <input id="target_price_s" type="number" step="0.01" placeholder="Ex.: 2999" />
+              </div>
+            </div>
+
+            <label for="exclude_keywords">Palavras bloqueadas (vírgula)</label>
+            <input id="exclude_keywords" placeholder="capa, pelicula, usado, controle, caixa" />
+
+            <label for="include_keywords">Palavras obrigatórias (vírgula, opcional)</label>
+            <input id="include_keywords" placeholder="Ex.: slim, 1tb" />
+          </div>
+
+          <div id="url-only-fields" style="display:none;">
+            <label for="target_price_u">Preço alvo (R$)</label>
+            <input id="target_price_u" type="number" step="0.01" placeholder="Ex.: 350.00" />
+          </div>
+
+          <div class="row-2">
+            <div>
+              <label for="interval_minutes">Intervalo (min)</label>
+              <input id="interval_minutes" type="number" min="1" max="1440" value="10" />
+            </div>
+            <div>
+              <label for="cooldown_hours">Cooldown alerta (h)</label>
+              <input id="cooldown_hours" type="number" min="1" max="720" value="12" />
+            </div>
+          </div>
+
+          <div style="margin-top: 16px;">
+            <button type="submit" class="primary" style="width: 100%;">Adicionar Alerta</button>
+          </div>
+        </form>
+
+        <div class="health-list" id="domain-health-box"></div>
+      </div>
+
+      <div class="card">
+        <h2>Produtos Monitorados</h2>
+        <div id="watch-list" class="watch-list">
+          <div style="color: var(--muted);">Carregando...</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      setTimeout(() => { el.style.display = "none"; }, 4200);
+    }
+
+    function fmtBRL(val) {
+      if (val === null || val === undefined || val === "") return "—";
+      const num = Number(val);
+      if (Number.isNaN(num)) return "—";
+      return num.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+    }
+
+    function toggleModeFields() {
+      const mode = document.getElementById("mode").value;
+      const isSearch = mode === "search";
+      document.getElementById("search-only-fields").style.display = isSearch ? "block" : "none";
+      document.getElementById("url-only-fields").style.display = isSearch ? "none" : "block";
+      document.getElementById("query-label").textContent = isSearch
+        ? "Termo de busca ou modelo"
+        : "URL completa do produto";
+      document.getElementById("query_or_url").placeholder = isSearch
+        ? "Ex.: RTX 4070 Super 12GB"
+        : "https://www.kabum.com.br/produto/...";
+    }
+
+    function statusBadge(status) {
+      if (!status) return '<span class="badge warn">AGUARDANDO</span>';
+      if (status === "OK") return '<span class="badge ok">OK</span>';
+      if (status === "BLOCKED") return '<span class="badge blocked">BLOQUEADO</span>';
+      return `<span class="badge warn">${status}</span>`;
+    }
+
+    async function loadHealth() {
+      const res = await fetch("/api/health");
+      const data = await res.json();
+      document.getElementById("kpi-active").textContent = data.watches_active;
+      document.getElementById("kpi-total").textContent = `Total cadastrados: ${data.watches_total}`;
+      document.getElementById("kpi-hit").textContent = data.below_target;
+
+      const prov = [];
+      if (data.providers.searxng_enabled) prov.push("SearXNG");
+      if (data.providers.catalog_stores_enabled > 0) prov.push(`${data.providers.catalog_stores_enabled} Catálogos JSON`);
+      if (data.providers.ml_api_configured) prov.push("ML API");
+      prov.push("URL Direta");
+      document.getElementById("kpi-providers").textContent = prov.join(" • ");
+      document.getElementById("kpi-notifiers").textContent =
+        "Alertas: " + (data.notifiers.length ? data.notifiers.join(", ") : "nenhum configurado");
+
+      const failing = (data.domain_health || []).filter(d => d.consecutive_failures > 0);
+      document.getElementById("kpi-health").textContent = failing.length
+        ? `${failing.length} domínio(s) em atenção`
+        : "Todos saudáveis";
+
+      const box = document.getElementById("domain-health-box");
+      if (failing.length) {
+        box.innerHTML = "<strong>Domínios com bloqueio/falha recente:</strong><br/>" +
+          failing.map(d => `• ${d.domain}: ${d.last_status} (${d.consecutive_failures}x)`).join("<br/>");
+      } else {
+        box.innerHTML = "";
+      }
+    }
+
+    async function loadWatches() {
+      const res = await fetch("/api/watches");
+      const items = await res.json();
+      const root = document.getElementById("watch-list");
+      if (!items.length) {
+        root.innerHTML = '<div style="color: var(--muted);">Nenhum monitoramento cadastrado ainda. Use o formulário ao lado ou os comandos do Telegram.</div>';
+        return;
+      }
+
+      root.innerHTML = items.map(w => {
+        const hit = w.last_price !== null && Number(w.last_price) <= Number(w.target_price);
+        const link = w.last_url || (w.mode === "url" ? w.query_or_url : "");
+        return `
+          <div class="watch-item ${hit ? "hit" : ""}" id="watch-${w.id}">
+            <div class="watch-top">
+              <div>
+                <div class="watch-title">
+                  #${w.id} ${escapeHtml(w.name)}
+                  <span class="badge mode">${w.mode}</span>
+                  ${statusBadge(w.last_status)}
+                  ${w.enabled ? "" : '<span class="badge warn">PAUSADO</span>'}
+                </div>
+                <div class="watch-meta">
+                  ${escapeHtml(w.query_or_url)} ${w.ean ? `| EAN: ${escapeHtml(w.ean)}` : ""} | a cada ${w.interval_minutes} min
+                </div>
+              </div>
+            </div>
+            <div class="prices">
+              <div class="price-now">${fmtBRL(w.last_price)}</div>
+              <div class="price-target">Alvo: <strong>${fmtBRL(w.target_price)}</strong></div>
+              ${w.lowest_price ? `<div class="price-target">Menor histórico: ${fmtBRL(w.lowest_price)}</div>` : ""}
+              ${w.last_store ? `<div class="price-target">Loja: <strong>${escapeHtml(w.last_store)}</strong></div>` : ""}
+              ${link ? `<a href="${escapeAttr(link)}" target="_blank" rel="noopener">Abrir oferta ↗</a>` : ""}
+            </div>
+            ${w.last_error ? `<div class="watch-meta" style="color:#fca5a5;">Último aviso: ${escapeHtml(w.last_error)}</div>` : ""}
+            <div class="actions">
+              <button class="secondary small" onclick="checkNow(${w.id}, false)">Checar agora</button>
+              ${w.mode === "search" ? `<button class="small" onclick="checkNow(${w.id}, true)">Redescobrir URLs</button>` : ""}
+              ${w.mode === "search" ? `<button class="small" onclick="showUrls(${w.id})">URLs descobertas</button>` : ""}
+              <button class="small" onclick="showHistory(${w.id})">Histórico</button>
+              <button class="small" onclick="toggleWatch(${w.id}, ${!w.enabled})">${w.enabled ? "Pausar" : "Retomar"}</button>
+              <button class="danger small" onclick="deleteWatch(${w.id})">Remover</button>
+            </div>
+            <div class="drawer" id="drawer-${w.id}" style="display:none;"></div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function escapeAttr(s) { return escapeHtml(s); }
+
+    async function createWatch(e) {
+      e.preventDefault();
+      const mode = document.getElementById("mode").value;
+      const targetRaw = mode === "search"
+        ? document.getElementById("target_price_s").value
+        : document.getElementById("target_price_u").value;
+      if (!targetRaw || Number(targetRaw) <= 0) {
+        showToast("Informe um preço alvo válido.");
+        return;
+      }
+      const splitCsv = id => document.getElementById(id).value.split(",").map(s => s.trim()).filter(Boolean);
+      const minRaw = document.getElementById("min_price").value;
+      const payload = {
+        name: document.getElementById("name").value.trim(),
+        mode,
+        query_or_url: document.getElementById("query_or_url").value.trim(),
+        ean: mode === "search" ? (document.getElementById("ean").value.trim() || null) : null,
+        target_price: Number(targetRaw),
+        min_price: (mode === "search" && minRaw) ? Number(minRaw) : null,
+        exclude_keywords: mode === "search" ? splitCsv("exclude_keywords") : [],
+        include_keywords: mode === "search" ? splitCsv("include_keywords") : [],
+        interval_minutes: Number(document.getElementById("interval_minutes").value || 10),
+        cooldown_hours: Number(document.getElementById("cooldown_hours").value || 12),
+      };
+      const res = await fetch("/api/watches", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        showToast("Erro ao salvar monitoramento.");
+        return;
+      }
+      document.getElementById("watch-form").reset();
+      toggleModeFields();
+      showToast("Monitoramento adicionado!");
+      await refreshAll();
+    }
+
+    async function checkNow(id, discover) {
+      showToast(discover ? `Redescobrindo URLs do item #${id}...` : `Checando item #${id}...`);
+      const res = await fetch(`/api/watches/${id}/check?discover=${discover}`, { method: "POST" });
+      const data = await res.json();
+      if (data.best_offer) {
+        showToast(`#${id}: ${fmtBRL(data.best_offer.price)} em ${data.best_offer.store}`);
+      } else {
+        showToast(`#${id}: ${data.status}${data.errors?.length ? " — " + data.errors[0] : ""}`);
+      }
+      await refreshAll();
+    }
+
+    async function toggleWatch(id, enabled) {
+      await fetch(`/api/watches/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      await refreshAll();
+    }
+
+    async function deleteWatch(id) {
+      if (!confirm(`Remover monitoramento #${id}?`)) return;
+      await fetch(`/api/watches/${id}`, { method: "DELETE" });
+      showToast(`Monitoramento #${id} removido.`);
+      await refreshAll();
+    }
+
+    async function showUrls(id) {
+      const drawer = document.getElementById(`drawer-${id}`);
+      const res = await fetch(`/api/watches/${id}/urls`);
+      const urls = await res.json();
+      drawer.style.display = "block";
+      if (!urls.length) {
+        drawer.innerHTML = "Nenhuma URL descoberta ainda. Clique em <strong>Redescobrir URLs</strong>.";
+        return;
+      }
+      drawer.innerHTML = "<strong>URLs descobertas (desative falsos positivos com 1 clique):</strong>" +
+        urls.map(u => `
+          <div class="url-row">
+            <div style="min-width:0;">
+              <a href="${escapeAttr(u.url)}" target="_blank" rel="noopener">${escapeHtml(u.domain)}</a>
+              — ${escapeHtml(u.title || u.url)}
+              (${fmtBRL(u.last_price)} • ${u.last_status || "pendente"})
+            </div>
+            <button class="small" onclick="toggleDiscovered(${id}, ${u.id}, ${!u.enabled})">
+              ${u.enabled ? "Ignorar" : "Reativar"}
+            </button>
+          </div>
+        `).join("");
+    }
+
+    async function toggleDiscovered(watchId, discoveredId, enabled) {
+      await fetch(`/api/discovered-urls/${discoveredId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      await showUrls(watchId);
+    }
+
+    async function showHistory(id) {
+      const drawer = document.getElementById(`drawer-${id}`);
+      const res = await fetch(`/api/watches/${id}/history?limit=12`);
+      const rows = await res.json();
+      drawer.style.display = "block";
+      if (!rows.length) {
+        drawer.innerHTML = "Sem histórico registrado ainda.";
+        return;
+      }
+      drawer.innerHTML = "<strong>Últimas checagens:</strong>" +
+        rows.map(r => `
+          <div class="url-row">
+            <div>${new Date(r.checked_at).toLocaleString("pt-BR")} • <strong>${fmtBRL(r.price)}</strong> • ${escapeHtml(r.store || r.provider)}</div>
+            <div>${statusBadge(r.status)}</div>
+          </div>
+        `).join("");
+    }
+
+    async function testNotification() {
+      const res = await fetch("/api/notify/test", { method: "POST" });
+      const data = await res.json();
+      showToast(data.ok ? "Notificação de teste enviada!" : (data.detail || "Falha ao enviar notificação."));
+    }
+
+    async function refreshAll() {
+      await Promise.all([loadHealth(), loadWatches()]);
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

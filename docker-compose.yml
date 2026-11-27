@@ -1,0 +1,45 @@
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: price-watcher-searxng
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-America/Sao_Paulo}
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    networks:
+      - price_watcher_net
+
+  price-watcher:
+    build: .
+    container_name: price-watcher-br
+    restart: unless-stopped
+    depends_on:
+      - searxng
+    ports:
+      - "${PW_PORT:-8095}:8095"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PW_HOST=0.0.0.0
+      - PW_PORT=8095
+      - PW_DB_PATH=/data/prices.db
+      - PW_CONFIG_PATH=/config/config.yaml
+      - SEARXNG_URL=http://searxng:8080
+      - TZ=${TZ:-America/Sao_Paulo}
+    volumes:
+      - ./data:/data
+      - ./config.yaml:/config/config.yaml:ro
+    networks:
+      - price_watcher_net
+
+networks:
+  price_watcher_net:
+    driver: bridge

@@ -1,0 +1,80 @@
+# =====================================================================
+# Price Watcher BR - Configuração de Lojas, Seletores e Produtos
+# Copie para config.yaml (ou monte em /config/config.yaml no Docker).
+# Produtos também podem ser gerenciados pelo Painel Web (:8095) ou Telegram!
+# =====================================================================
+
+# Domínios prioritários usados pelo SearXNG na descoberta direcionada
+priority_domains:
+  - amazon.com.br
+  - mercadolivre.com.br
+  - kabum.com.br
+  - pichau.com.br
+  - terabyteshop.com.br
+  - magazineluiza.com.br
+  - casasbahia.com.br
+  - fastshop.com.br
+  - kalunga.com.br
+  - carrefour.com.br
+
+# Lojas com APIs públicas de catálogo JSON (100% gratuitas, sem chave!)
+# Adicione aqui qualquer loja brasileira baseada em VTEX, Shopify ou WooCommerce.
+catalog_stores:
+  - name: Carrefour
+    platform: vtex
+    base_url: https://www.carrefour.com.br
+    enabled: true
+  - name: Fast Shop
+    platform: vtex
+    base_url: https://www.fastshop.com.br
+    enabled: true
+  - name: Polishop
+    platform: vtex
+    base_url: https://www.polishop.com.br
+    enabled: true
+  - name: Kalunga
+    platform: vtex
+    base_url: https://www.kalunga.com.br
+    enabled: false
+
+# Seletores CSS opcionais por domínio (úteis para priorizar preço à vista no Pix)
+domain_selectors:
+  kabum.com.br:
+    - "h4.finalPrice"
+    - "[class*='finalPrice']"
+  pichau.com.br:
+    - "[class*='price_vista']"
+  terabyteshop.com.br:
+    - "#valVista"
+    - ".prod-new-price span"
+  amazon.com.br:
+    - "#corePriceDisplay_desktop_feature_div .a-offscreen"
+    - "#price_inside_buybox"
+    - ".a-price .a-offscreen"
+  mercadolivre.com.br:
+    - ".ui-pdp-price__second-line .andes-money-amount__fraction"
+
+# Exemplos iniciais (deixe vazio [] se preferir cadastrar tudo pela Web UI ou Telegram)
+watches:
+  # Exemplo 1: Busca por nome/modelo com proteção contra falsos positivos (capinhas/usados)
+  - name: "PlayStation 5 Slim Digital 1TB"
+    mode: search
+    query_or_url: "PlayStation 5 Slim Digital 1TB"
+    ean: "0711719577294"
+    target_price: 2999.00
+    min_price: 2200.00
+    include_keywords: ["slim"]
+    exclude_keywords: ["usado", "controle", "capa", "adesivo", "suporte", "base", "caixa vazia", "jogo"]
+    interval_minutes: 10
+    discovery_interval_minutes: 180
+    cooldown_hours: 12
+    enabled: false
+
+  # Exemplo 2: Monitoramento direto de URL (0 custo de busca, ideal para loja específica)
+  - name: "SSD NVMe 1TB (Exemplo URL)"
+    mode: url
+    query_or_url: "https://www.kabum.com.br/produto/380745/ssd-kingston-nv2-1-tb-m-2-2280-pcie-nvme"
+    target_price: 350.00
+    interval_minutes: 10
+    cooldown_hours: 12
+    enabled: false

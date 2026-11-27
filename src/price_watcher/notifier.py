@@ -51,21 +51,30 @@ class Notifier:
         return results
 
     async def _send_telegram(self, client: httpx.AsyncClient, message: str) -> bool:
-        url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
-        payload = {
-            "chat_id": self.settings.telegram_chat_id,
-            "text": message,
-            "disable_web_page_preview": False,
-        }
-        try:
-            resp = await client.post(url, json=payload)
-            if resp.status_code == 200:
-                return True
-            logger.error("Falha Telegram HTTP %s: %s", resp.status_code, resp.text[:300])
+        token = (self.settings.telegram_bot_token or "").strip()
+        chat_ids = [
+            c.strip() for c in str(self.settings.telegram_chat_id or "").split(",") if c.strip()
+        ]
+        if not token or not chat_ids:
             return False
-        except httpx.HTTPError as exc:
-            logger.error("Erro de rede ao enviar Telegram: %s", exc)
-            return False
+
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        any_ok = False
+        for chat_id in chat_ids:
+            payload = {
+                "chat_id": chat_id,
+                "text": message,
+                "disable_web_page_preview": False,
+            }
+            try:
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 200:
+                    any_ok = True
+                else:
+                    logger.error("Falha Telegram HTTP %s: %s", resp.status_code, resp.text[:300])
+            except httpx.HTTPError as exc:
+                logger.error("Erro de rede ao enviar Telegram: %s", exc)
+        return any_ok
 
     async def _send_ntfy(
         self,

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from price_watcher.models import CatalogStoreConfig, WatchCreate
@@ -72,6 +72,26 @@ class Settings(BaseSettings):
     ml_client_id: Optional[str] = None
     ml_client_secret: Optional[str] = None
     ml_refresh_token: Optional[str] = None
+
+    @field_validator(
+        "telegram_bot_token",
+        "telegram_chat_id",
+        "ntfy_url",
+        "ntfy_topic",
+        "ntfy_token",
+        "discord_webhook_url",
+        "ml_access_token",
+        "ml_client_id",
+        "ml_client_secret",
+        "ml_refresh_token",
+        mode="before",
+    )
+    @classmethod
+    def _strip_optional_str(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
     @property
     def telegram_configured(self) -> bool:

@@ -30,3 +30,13 @@ engines:
     disabled: false
   - name: qwant
     disabled: true
+  - name: wikipedia
+    disabled: true
+  - name: wikidata
+    disabled: true
+  - name: openstreetmap
+    disabled: true
+  - name: ahmia
+    disabled: true
+  - name: torch
+    disabled: true

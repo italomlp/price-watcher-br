@@ -240,9 +240,52 @@ class TelegramBotRunner:
 
         return "Comando não reconhecido. Envie /ajuda para ver os comandos."
 
+    def _allowed_chat_ids(self) -> set[str]:
+        raw = str(self.settings.telegram_chat_id or "")
+        return {part.strip() for part in raw.split(",") if part.strip()}
+
+    async def process_update(
+        self,
+        update: dict,
+        client: httpx.AsyncClient,
+        base_url: str,
+    ) -> bool:
+        self._offset = int(update["update_id"]) + 1
+        msg = update.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
+        text = (msg.get("text") or "").strip()
+        if not text:
+            return False
+
+        allowed_chats = self._allowed_chat_ids()
+        if chat_id not in allowed_chats:
+            logger.warning(
+                "Mensagem ignorada no Telegram: chat_id=%s não autorizado "
+                "(TELEGRAM_CHAT_ID configurado=%s). Se este for o seu chat, atualize "
+                "TELEGRAM_CHAT_ID=%s.",
+                chat_id,
+                self.settings.telegram_chat_id,
+                chat_id,
+            )
+            return False
+
+        reply = await self.handle_command(text, client)
+        send_resp = await client.post(
+            f"{base_url}/sendMessage",
+            json={"chat_id": chat_id, "text": reply},
+        )
+        if send_resp.status_code != 200:
+            logger.error(
+                "Falha ao enviar resposta no Telegram HTTP %s: %s",
+                send_resp.status_code,
+                send_resp.text[:300],
+            )
+            return False
+        return True
+
     async def _poll_loop(self) -> None:
-        base_url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}"
-        allowed_chat = str(self.settings.telegram_chat_id)
+        token = (self.settings.telegram_bot_token or "").strip()
+        base_url = f"https://api.telegram.org/bot{token}"
 
         async with build_http_client(timeout_seconds=35.0) as client:
             while not self._stop_event.is_set():
@@ -252,21 +295,16 @@ class TelegramBotRunner:
                         params={"offset": self._offset, "timeout": 25},
                     )
                     if resp.status_code != 200:
+                        logger.warning(
+                            "Telegram getUpdates retornou HTTP %s: %s",
+                            resp.status_code,
+                            resp.text[:300],
+                        )
                         await asyncio.sleep(5)
                         continue
                     data = resp.json()
                     for update in data.get("result") or []:
-                        self._offset = int(update["update_id"]) + 1
-                        msg = update.get("message") or {}
-                        chat_id = str((msg.get("chat") or {}).get("id") or "")
-                        text = msg.get("text") or ""
-                        if not text or chat_id != allowed_chat:
-                            continue
-                        reply = await self.handle_command(text, client)
-                        await client.post(
-                            f"{base_url}/sendMessage",
-                            json={"chat_id": chat_id, "text": reply},
-                        )
+                        await self.process_update(update, client, base_url)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

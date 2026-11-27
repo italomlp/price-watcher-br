@@ -20,6 +20,10 @@ def _setup_logging(verbose: bool = False) -> None:
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    if not verbose:
+        # Evita vazar o TELEGRAM_BOT_TOKEN nas URLs registradas pelo httpx em INFO
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 async def _cmd_check_once(force_discovery: bool) -> int:

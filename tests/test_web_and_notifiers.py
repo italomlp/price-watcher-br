@@ -113,3 +113,45 @@ def test_web_app_crud_and_dashboard(tmp_path):
         deleted = client.delete(f"/api/watches/{wid}")
         assert deleted.status_code == 200
         assert deleted.json() == {"deleted": True}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_telegram_process_update_auth_and_whitespace(tmp_path, caplog):
+    settings = Settings(
+        pw_db_path=str(tmp_path / "bot2.db"),
+        searxng_enabled=False,
+        telegram_bot_token="  tok123  ",
+        telegram_chat_id="  999888  ",
+    )
+    assert settings.telegram_bot_token == "tok123"
+    assert settings.telegram_chat_id == "999888"
+
+    storage = Storage(settings.pw_db_path)
+    engine = PriceWatchEngine(settings, YamlAppConfig(), storage)
+    bot = TelegramBotRunner(settings, storage, engine)
+    base_url = "https://api.telegram.org/bottok123"
+
+    send_route = respx.post(f"{base_url}/sendMessage").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+
+    async with httpx.AsyncClient() as client:
+        with caplog.at_level("WARNING"):
+            ok_unauth = await bot.process_update(
+                {"update_id": 10, "message": {"chat": {"id": 111222}, "text": "/start"}},
+                client,
+                base_url,
+            )
+        assert ok_unauth is False
+        assert "chat_id=111222" in caplog.text
+        assert send_route.call_count == 0
+
+        ok_auth = await bot.process_update(
+            {"update_id": 11, "message": {"chat": {"id": 999888}, "text": "/start"}},
+            client,
+            base_url,
+        )
+        assert ok_auth is True
+        assert send_route.call_count == 1
+

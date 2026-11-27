@@ -27,7 +27,8 @@ catalog_stores:
   - name: Fast Shop
     platform: vtex
     base_url: https://www.fastshop.com.br
-    enabled: true
+    # Desativada por padrão: a API VTEX legada da Fast Shop retorna HTTP 503 com frequência
+    enabled: false
   - name: Polishop
     platform: vtex
     base_url: https://www.polishop.com.br

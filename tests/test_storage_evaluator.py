@@ -117,3 +117,65 @@ async def test_engine_search_discovery_and_direct_url_tracking(tmp_path):
     discovered = storage.list_discovered_urls(watch.id)
     assert len(discovered) == 1
     assert discovered[0].last_price == Decimal("319.90")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_engine_rediscovery_prunes_stale_urls_and_snippet_fallback(tmp_path):
+    storage = Storage(tmp_path / "engine2.db")
+    settings = Settings(
+        pw_db_path=str(tmp_path / "engine2.db"),
+        searxng_url="http://searxng:8080",
+        searxng_enabled=True,
+    )
+    engine = PriceWatchEngine(settings, YamlAppConfig(catalog_stores=[]), storage)
+
+    watch = storage.create_watch(
+        WatchCreate(
+            name="Air Fryer KAF16A",
+            mode=WatchMode.SEARCH,
+            query_or_url="kitchen art KAF16A",
+            target_price=Decimal("410.00"),
+        )
+    )
+    # Simula lixo antigo salvo antes da melhoria
+    storage.upsert_discovered_url(
+        watch.id, "https://support.google.com/googleplay/answer/2479637", title="Support Google"
+    )
+    pinned = storage.upsert_discovered_url(
+        watch.id, "https://www.lojapinada.com.br/kaf16a", title="Loja Pinada"
+    )
+    storage.toggle_discovered_url(pinned.id, pinned=True)
+
+    respx.get("http://searxng:8080/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://www.mercadolivre.com.br/air-fryer-kitchen-art-kaf16a/p/MLB47063674",
+                        "title": "Air Fryer Kitchen Art 16L KAF16A",
+                        "content": "Oferta R$ 399,90 no Pix",
+                    }
+                ]
+            },
+        )
+    )
+    respx.get("https://www.mercadolivre.com.br/air-fryer-kitchen-art-kaf16a/p/MLB47063674").mock(
+        return_value=httpx.Response(403, text="Access denied")
+    )
+    respx.get("https://www.lojapinada.com.br/kaf16a").mock(
+        return_value=httpx.Response(403, text="Access denied")
+    )
+
+    summary = await engine.check_watch(watch, force_discovery=True, respect_backoff=False)
+    assert summary.status == CheckStatus.OK
+    assert summary.best_offer is not None
+    assert summary.best_offer.price == Decimal("399.90")
+    assert summary.best_offer.is_snippet_hint is True
+
+    urls = [u.url for u in storage.list_discovered_urls(watch.id)]
+    assert "https://support.google.com/googleplay/answer/2479637" not in urls
+    assert "https://www.lojapinada.com.br/kaf16a" in urls
+    assert "https://www.mercadolivre.com.br/air-fryer-kitchen-art-kaf16a/p/MLB47063674" in urls
+

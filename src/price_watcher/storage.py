@@ -356,10 +356,37 @@ class Storage:
         sql = "SELECT * FROM discovered_urls WHERE watch_id = ?"
         if only_enabled:
             sql += " AND enabled = 1"
-        sql += " ORDER BY pinned DESC, id ASC"
+        sql += (
+            " ORDER BY pinned DESC, "
+            "CASE last_status "
+            "WHEN 'OK' THEN 0 "
+            "WHEN 'OUT_OF_STOCK' THEN 1 "
+            "WHEN 'BLOCKED' THEN 3 "
+            "WHEN 'PARSE_ERROR' THEN 4 "
+            "WHEN 'ERROR' THEN 4 "
+            "ELSE 2 END ASC, "
+            "id ASC"
+        )
         with self._conn() as conn:
             rows = conn.execute(sql, (watch_id,)).fetchall()
             return [self._row_to_discovered(r) for r in rows]
+
+    def prune_unpinned_discovered_urls(self, watch_id: int, keep_urls: set[str]) -> int:
+        """Remove URLs descobertas não-fixadas que não pertencem ao conjunto recém-descoberto."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, url FROM discovered_urls WHERE watch_id = ? AND pinned = 0",
+                (watch_id,),
+            ).fetchall()
+            to_delete = [r["id"] for r in rows if r["url"] not in keep_urls]
+            if not to_delete:
+                return 0
+            placeholders = ",".join("?" for _ in to_delete)
+            cur = conn.execute(
+                f"DELETE FROM discovered_urls WHERE id IN ({placeholders})",
+                to_delete,
+            )
+            return cur.rowcount
 
     def update_discovered_url_result(
         self,
@@ -621,7 +648,11 @@ class Storage:
         failures = (current.consecutive_failures if current else 0) + 1
         # Backoff exponencial limitado a 6 horas (15m, 30m, 60m, 120m, 240m, 360m)
         backoff_mins = min(base_backoff_minutes * (2 ** (failures - 1)), 360)
-        backoff_until = now + timedelta(minutes=backoff_mins) if status == CheckStatus.BLOCKED else None
+        backoff_until = (
+            now + timedelta(minutes=backoff_mins)
+            if status in (CheckStatus.BLOCKED, CheckStatus.ERROR)
+            else None
+        )
 
         with self._conn() as conn:
             conn.execute(

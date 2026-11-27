@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import httpx
@@ -10,7 +11,10 @@ from price_watcher.parser import parse_brl_price
 from price_watcher.storage import Storage
 
 ML_SEARCH_URL = "https://api.mercadolibre.com/sites/MLB/search"
+ML_ITEM_URL = "https://api.mercadolibre.com/items/{item_id}"
 ML_TOKEN_URL = "https://api.mercadolibre.com/oauth/token"
+_ML_ITEM_ID_RE = re.compile(r"^MLB\d+$", re.IGNORECASE)
+_NUMERIC_EAN_RE = re.compile(r"^\d{8,14}$")
 
 
 class MercadoLivreApiProvider:
@@ -59,6 +63,33 @@ class MercadoLivreApiProvider:
             return False
         return False
 
+    async def _fetch_item_by_id(
+        self, client: httpx.AsyncClient, item_id: str, headers: dict[str, str]
+    ) -> Optional[Offer]:
+        try:
+            resp = await client.get(ML_ITEM_URL.format(item_id=item_id.upper()), headers=headers)
+            if resp.status_code != 200:
+                return None
+            item = resp.json()
+            price = parse_brl_price(item.get("price"))
+            permalink = str(item.get("permalink") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if price is None or not permalink or not title:
+                return None
+            avail_qty = item.get("available_quantity")
+            status = str(item.get("status") or "active").lower()
+            in_stock = status == "active" and (True if avail_qty is None else int(avail_qty) > 0)
+            return Offer(
+                title=title,
+                price=price,
+                store="Mercado Livre",
+                url=permalink,
+                in_stock=in_stock,
+                provider="mercadolivre_api",
+            )
+        except (httpx.HTTPError, ValueError):
+            return None
+
     async def search(
         self,
         client: httpx.AsyncClient,
@@ -75,10 +106,18 @@ class MercadoLivreApiProvider:
         if not self._access_token:
             await self._refresh_access_token(client)
 
-        search_q = ean or query
+        clean_ean = (ean or "").strip()
         headers = {"Accept": "application/json"}
         if self._access_token:
             headers["Authorization"] = f"Bearer {self._access_token}"
+
+        direct_offers: list[Offer] = []
+        if clean_ean and _ML_ITEM_ID_RE.fullmatch(clean_ean):
+            direct_offer = await self._fetch_item_by_id(client, clean_ean, headers)
+            if direct_offer is not None:
+                direct_offers.append(direct_offer)
+
+        search_q = clean_ean if (clean_ean and _NUMERIC_EAN_RE.fullmatch(clean_ean)) else query
 
         try:
             resp = await client.get(
@@ -94,6 +133,13 @@ class MercadoLivreApiProvider:
                     headers=headers,
                 )
         except httpx.HTTPError as exc:
+            if direct_offers:
+                return ProviderFetchResult(
+                    status=CheckStatus.OK,
+                    offers=direct_offers,
+                    provider="mercadolivre_api",
+                    domain="mercadolivre.com.br",
+                )
             return ProviderFetchResult(
                 status=CheckStatus.ERROR,
                 error_message=f"Erro na API do Mercado Livre: {exc}",
@@ -102,6 +148,13 @@ class MercadoLivreApiProvider:
             )
 
         if resp.status_code in (401, 403, 429):
+            if direct_offers:
+                return ProviderFetchResult(
+                    status=CheckStatus.OK,
+                    offers=direct_offers,
+                    provider="mercadolivre_api",
+                    domain="mercadolivre.com.br",
+                )
             msg = f"API Mercado Livre retornou HTTP {resp.status_code} (verifique token OAuth)"
             self.storage.record_domain_failure("api.mercadolibre.com", CheckStatus.BLOCKED, msg)
             return ProviderFetchResult(
@@ -112,6 +165,13 @@ class MercadoLivreApiProvider:
             )
 
         if resp.status_code >= 400:
+            if direct_offers:
+                return ProviderFetchResult(
+                    status=CheckStatus.OK,
+                    offers=direct_offers,
+                    provider="mercadolivre_api",
+                    domain="mercadolivre.com.br",
+                )
             return ProviderFetchResult(
                 status=CheckStatus.ERROR,
                 error_message=f"API Mercado Livre HTTP {resp.status_code}",
@@ -122,6 +182,13 @@ class MercadoLivreApiProvider:
         try:
             data = resp.json()
         except ValueError:
+            if direct_offers:
+                return ProviderFetchResult(
+                    status=CheckStatus.OK,
+                    offers=direct_offers,
+                    provider="mercadolivre_api",
+                    domain="mercadolivre.com.br",
+                )
             return ProviderFetchResult(
                 status=CheckStatus.PARSE_ERROR,
                 error_message="JSON inválido da API do Mercado Livre",
@@ -129,13 +196,15 @@ class MercadoLivreApiProvider:
                 domain="mercadolivre.com.br",
             )
 
-        offers: list[Offer] = []
+        offers: list[Offer] = list(direct_offers)
+        seen_urls = {o.url for o in offers}
         for item in data.get("results") or []:
             price = parse_brl_price(item.get("price"))
             permalink = str(item.get("permalink") or "").strip()
             title = str(item.get("title") or "").strip()
-            if price is None or not permalink or not title:
+            if price is None or not permalink or not title or permalink in seen_urls:
                 continue
+            seen_urls.add(permalink)
             avail_qty = item.get("available_quantity")
             in_stock = True if avail_qty is None else int(avail_qty) > 0
             offers.append(

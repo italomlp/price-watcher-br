@@ -28,10 +28,20 @@ DEFAULT_DOMAIN_SELECTORS: dict[str, list[str]] = {
     "terabyteshop.com.br": ["#valVista", ".prod-new-price span"],
     "amazon.com.br": [
         "#corePriceDisplay_desktop_feature_div .a-offscreen",
+        "#corePrice_feature_div .a-offscreen",
+        ".apexPriceToPay .a-offscreen",
         "#price_inside_buybox",
+        "#priceblock_ourprice",
+        "#priceblock_dealprice",
+        "[data-a-color='price'] .a-offscreen",
         ".a-price .a-offscreen",
     ],
-    "mercadolivre.com.br": [".ui-pdp-price__second-line .andes-money-amount__fraction"],
+    "mercadolivre.com.br": [
+        "meta[itemprop='price']",
+        ".ui-pdp-price__second-line .andes-money-amount__fraction",
+    ],
+    "magazineluiza.com.br": ["[data-testid='price-value']"],
+    "casasbahia.com.br": ["#product-price", "[data-testid='product-price-value']"],
 }
 
 
@@ -56,7 +66,7 @@ class Settings(BaseSettings):
     pw_jitter_ratio: float = 0.15
     pw_scheduler_enabled: bool = True
     pw_http_timeout_seconds: float = 20.0
-    pw_max_discovered_urls_per_watch: int = 8
+    pw_max_discovered_urls_per_watch: int = 15
 
     telegram_bot_token: Optional[str] = None
     telegram_chat_id: Optional[str] = None

@@ -74,10 +74,11 @@ class DirectUrlProvider:
 
         block_reason = detect_block_reason(resp.status_code, resp.text, str(resp.url))
         if block_reason:
-            self.storage.record_domain_failure(domain, CheckStatus.BLOCKED, block_reason)
+            msg = f"{domain}: {block_reason}"
+            self.storage.record_domain_failure(domain, CheckStatus.BLOCKED, msg)
             return ProviderFetchResult(
                 status=CheckStatus.BLOCKED,
-                error_message=block_reason,
+                error_message=msg,
                 provider="direct_url",
                 domain=domain,
             )

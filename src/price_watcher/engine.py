@@ -194,7 +194,7 @@ class PriceWatchEngine:
 
         # 2. Catálogos JSON públicos (VTEX / Shopify / WooCommerce)
         catalog_results = await self.catalogs.search_all(
-            client, watch.query_or_url, ean=watch.ean
+            client, watch.query_or_url, ean=watch.ean, respect_backoff=respect_backoff
         )
         for cat_res in catalog_results:
             all_offers.extend(cat_res.offers)
@@ -206,11 +206,20 @@ class PriceWatchEngine:
         # 3. Descoberta via SearXNG local (em ritmo espaçado ou forçado)
         if self.settings.searxng_enabled and (force_discovery or self.needs_discovery(watch)):
             ran_discovery = True
-            sx_res = await self.searxng.discover(client, watch.query_or_url, ean=watch.ean)
+            sx_res = await self.searxng.discover(
+                client,
+                watch.query_or_url,
+                ean=watch.ean,
+                exclude_keywords=watch.exclude_keywords,
+            )
             if sx_res.error_message:
                 errors.append(sx_res.error_message)
             all_offers.extend(sx_res.offers)
             if watch.auto_track_discovered_urls:
+                if force_discovery and sx_res.discovered_urls:
+                    self.storage.prune_unpinned_discovered_urls(
+                        watch.id, {u for u, _ in sx_res.discovered_urls}
+                    )
                 for url, title in sx_res.discovered_urls:
                     self.storage.upsert_discovered_url(watch.id, url, title=title)
                     discovered_count += 1
@@ -233,6 +242,37 @@ class PriceWatchEngine:
                     had_blocked = True
                 if url_res.error_message:
                     errors.append(url_res.error_message)
+
+        # 5. Fallback: se todas as URLs diretas falharam/foram bloqueadas numa checagem manual,
+        # consulta snippets do SearXNG para obter pistas de preço e novas lojas sem bloqueio
+        if (
+            not all_offers
+            and had_blocked
+            and not ran_discovery
+            and not respect_backoff
+            and self.settings.searxng_enabled
+        ):
+            ran_discovery = True
+            sx_fallback = await self.searxng.discover(
+                client,
+                watch.query_or_url,
+                ean=watch.ean,
+                exclude_keywords=watch.exclude_keywords,
+            )
+            if sx_fallback.error_message:
+                errors.append(sx_fallback.error_message)
+            all_offers.extend(sx_fallback.offers)
+            if watch.auto_track_discovered_urls:
+                for url, title in sx_fallback.discovered_urls:
+                    self.storage.upsert_discovered_url(watch.id, url, title=title)
+                    discovered_count += 1
+
+        # Remove mensagens de erro duplicadas preservando ordem
+        dedup_errors: list[str] = []
+        for err in errors:
+            if err and err not in dedup_errors:
+                dedup_errors.append(err)
+        errors = dedup_errors
 
         decision = self.evaluator.evaluate(watch, all_offers)
         best = decision.best_offer

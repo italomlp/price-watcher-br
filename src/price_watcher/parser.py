@@ -376,6 +376,61 @@ def extract_from_html(
             provider=f"{provider}:meta",
         )
 
+    # 5. Scripts embutidos de plataformas BR (VTEX skuJson / vtex.events.addData)
+    embedded = _extract_from_embedded_store_scripts(soup)
+    if embedded is not None:
+        title, price, in_stock = embedded
+        return Offer(
+            title=title or fallback_title,
+            price=price,
+            store=domain,
+            url=url,
+            in_stock=in_stock,
+            provider=f"{provider}:embedded",
+        )
+
+    return None
+
+
+def _extract_from_embedded_store_scripts(
+    soup: BeautifulSoup,
+) -> Optional[tuple[Optional[str], Decimal, bool]]:
+    """Fallback para scripts de dados públicos comuns em lojas BR (VTEX skuJson, etc.)."""
+    for script in soup.find_all("script"):
+        text = script.string or ""
+        if not text or ("skuJson" not in text and "productPriceTo" not in text):
+            continue
+        m_sku = re.search(r"skuJson(?:_\d+)?\s*=\s*(\{.*?\});", text, re.DOTALL)
+        if m_sku:
+            try:
+                data = json.loads(m_sku.group(1))
+            except json.JSONDecodeError:
+                data = None
+            if isinstance(data, dict):
+                title = str(data.get("name") or "").strip() or None
+                prices: list[Decimal] = []
+                any_available = False
+                for sku in data.get("skus") or []:
+                    if not isinstance(sku, dict):
+                        continue
+                    avail = bool(sku.get("available", True))
+                    raw_best = sku.get("bestPrice") or sku.get("bestPriceFormated")
+                    if isinstance(raw_best, int) and raw_best > 0:
+                        val = (Decimal(raw_best) / Decimal(100)).quantize(Decimal("0.01"))
+                    else:
+                        val = parse_brl_price(raw_best)
+                    if val is not None:
+                        if avail:
+                            any_available = True
+                        prices.append(val)
+                if prices:
+                    return (title, min(prices), any_available)
+
+        m_price = re.search(r'"productPriceTo"\s*:\s*"?([0-9.,]+)"?', text)
+        if m_price:
+            val = parse_brl_price(m_price.group(1))
+            if val is not None:
+                return (None, val, True)
     return None
 
 

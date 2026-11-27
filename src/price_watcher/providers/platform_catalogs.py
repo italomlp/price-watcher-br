@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from typing import Any, Optional
 from urllib.parse import quote, urljoin
@@ -12,10 +13,13 @@ from price_watcher.models import (
     CheckStatus,
     Offer,
     ProviderFetchResult,
+    utcnow,
 )
 from price_watcher.parser import extract_domain, parse_brl_price
 from price_watcher.providers.base import DomainLimiter, detect_block_reason
 from price_watcher.storage import Storage
+
+_NUMERIC_EAN_RE = re.compile(r"^\d{8,14}$")
 
 
 class PlatformCatalogProvider:
@@ -31,14 +35,24 @@ class PlatformCatalogProvider:
         self.stores = [s for s in stores if s.enabled]
         self.limiter = limiter or DomainLimiter()
 
+    def _in_backoff(self, domain: str, respect_backoff: bool) -> bool:
+        if not respect_backoff:
+            return False
+        health = self.storage.get_domain_health(domain)
+        return bool(health and health.backoff_until and health.backoff_until > utcnow())
+
     async def search_all(
         self,
         client: httpx.AsyncClient,
         query: str,
         ean: Optional[str] = None,
+        respect_backoff: bool = True,
     ) -> list[ProviderFetchResult]:
         results: list[ProviderFetchResult] = []
         for store in self.stores:
+            domain = extract_domain(store.base_url)
+            if self._in_backoff(domain, respect_backoff):
+                continue
             if store.platform == CatalogPlatform.VTEX:
                 res = await self._search_vtex(client, store, query, ean)
             elif store.platform == CatalogPlatform.SHOPIFY:
@@ -59,21 +73,24 @@ class PlatformCatalogProvider:
     ) -> ProviderFetchResult:
         domain = extract_domain(store.base_url)
         endpoint = f"{store.base_url}/api/catalog_system/pub/products/search"
-        params = {"fq": f"alternateIds_Ean:{ean}"} if ean else {"ft": query}
+        numeric_ean = ean.strip() if (ean and _NUMERIC_EAN_RE.fullmatch(ean.strip())) else None
+        params = {"fq": f"alternateIds_Ean:{numeric_ean}"} if numeric_ean else {"ft": query}
 
         async with self.limiter.for_domain(domain):
             try:
                 resp = await client.get(endpoint, params=params, headers={"Accept": "application/json"})
             except httpx.HTTPError as exc:
+                msg = f"Erro VTEX ({store.name}): {exc}"
+                self.storage.record_domain_failure(domain, CheckStatus.ERROR, msg)
                 return ProviderFetchResult(
                     status=CheckStatus.ERROR,
-                    error_message=f"Erro VTEX ({store.name}): {exc}",
+                    error_message=msg,
                     provider=f"vtex:{store.name}",
                     domain=domain,
                 )
 
-        # Se busca por EAN não retornou nada, tenta por fulltext
-        if ean and resp.status_code in (200, 206):
+        # Se busca por EAN numérico não retornou nada, tenta por fulltext
+        if numeric_ean and resp.status_code in (200, 206):
             try:
                 data = resp.json()
             except ValueError:
@@ -85,9 +102,11 @@ class PlatformCatalogProvider:
                             endpoint, params={"ft": query}, headers={"Accept": "application/json"}
                         )
                     except httpx.HTTPError as exc:
+                        msg = f"Erro VTEX ({store.name}): {exc}"
+                        self.storage.record_domain_failure(domain, CheckStatus.ERROR, msg)
                         return ProviderFetchResult(
                             status=CheckStatus.ERROR,
-                            error_message=f"Erro VTEX ({store.name}): {exc}",
+                            error_message=msg,
                             provider=f"vtex:{store.name}",
                             domain=domain,
                         )
@@ -97,15 +116,17 @@ class PlatformCatalogProvider:
             self.storage.record_domain_failure(domain, CheckStatus.BLOCKED, block_reason)
             return ProviderFetchResult(
                 status=CheckStatus.BLOCKED,
-                error_message=block_reason,
+                error_message=f"VTEX ({store.name}): {block_reason}",
                 provider=f"vtex:{store.name}",
                 domain=domain,
             )
 
         if resp.status_code not in (200, 206):
+            msg = f"VTEX ({store.name}) HTTP {resp.status_code}"
+            self.storage.record_domain_failure(domain, CheckStatus.ERROR, msg)
             return ProviderFetchResult(
                 status=CheckStatus.ERROR,
-                error_message=f"VTEX ({store.name}) HTTP {resp.status_code}",
+                error_message=msg,
                 provider=f"vtex:{store.name}",
                 domain=domain,
             )

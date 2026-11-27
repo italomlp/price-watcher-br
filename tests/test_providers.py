@@ -196,3 +196,144 @@ async def test_direct_url_handles_429_and_enforces_backoff(tmp_path):
         assert second.status == CheckStatus.BLOCKED
         assert "backoff" in (second.error_message or "").lower()
         assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_searxng_rejects_irrelevant_and_non_product_urls_with_mlb_code():
+    respx.get("http://searxng:8080/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://www.amazon.com.br/dp/B000MLB01",
+                        "title": "47 Boné MLB unissex adulto cor alternativa Clean Up",
+                        "content": "Boné beisebol MLB por R$ 199,90",
+                    },
+                    {
+                        "url": "https://lista.mercadolivre.com.br/=mlb",
+                        "title": "=mlb | Mercado Livre",
+                        "content": "Resultados de busca",
+                    },
+                    {
+                        "url": "https://produto.mercadolivre.com.br/",
+                        "title": "Mercado Libre",
+                        "content": "Compre online",
+                    },
+                    {
+                        "url": "https://uolhost.uol.com.br/certificado-ssl",
+                        "title": "Certificado SSL: Compre e Tenha um Site Seguro",
+                        "content": "R$ 99,00",
+                    },
+                    {
+                        "url": "https://suporte.contabilizei.com.br/hc/pt-br/articles/123",
+                        "title": "Como criar uma procuração eletrônica para a Contabilizei?",
+                        "content": "Ajuda",
+                    },
+                    {
+                        "url": "https://support.google.com/googleplay/answer/2479637",
+                        "title": "Demander un remboursement sur Google Play",
+                        "content": "Support",
+                    },
+                    {
+                        "url": "https://www.mercadolivre.com.br/air-fryer-kitchen-art-16l-kaf16a/p/MLB47063674",
+                        "title": "Air Fryer Kitchen Art 16l 4 Em 1 Espeto Rotisserie Kaf16a",
+                        "content": "Compre por R$ 399,90 em até 10x sem juros",
+                    },
+                    {
+                        "url": "https://www.magazineluiza.com.br/air-fryer-kitchen-art-kaf16a-16l/p/123456/",
+                        "title": "Fritadeira Air Fryer Kitchen Art KAF16A 16L",
+                        "content": "Por R$ 409,00 no Pix",
+                    },
+                ]
+            },
+        )
+    )
+
+    provider = SearXNGDiscoveryProvider(
+        "http://searxng:8080",
+        priority_domains=["mercadolivre.com.br", "magazineluiza.com.br", "amazon.com.br"],
+    )
+    async with httpx.AsyncClient() as client:
+        res = await provider.discover(client, "kitchen art KAF16A", ean="MLB47063674")
+
+    assert res.status == CheckStatus.OK
+    urls = [u for u, _ in res.discovered_urls]
+    assert len(urls) == 2
+    assert "https://www.mercadolivre.com.br/air-fryer-kitchen-art-16l-kaf16a/p/MLB47063674" in urls
+    assert "https://www.magazineluiza.com.br/air-fryer-kitchen-art-kaf16a-16l/p/123456/" in urls
+    assert len(res.offers) == 2
+    assert min(o.price for o in res.offers) == Decimal("399.90")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_vtex_ignores_non_numeric_ean_and_respects_backoff(tmp_path):
+    storage = Storage(tmp_path / "vtex.db")
+    stores = [
+        CatalogStoreConfig(
+            name="Fast Shop", platform=CatalogPlatform.VTEX, base_url="https://www.fastshop.com.br"
+        )
+    ]
+
+    route = respx.get("https://www.fastshop.com.br/api/catalog_system/pub/products/search").mock(
+        return_value=httpx.Response(503, text="Service Unavailable")
+    )
+
+    provider = PlatformCatalogProvider(storage, stores)
+    async with httpx.AsyncClient() as client:
+        first = await provider.search_all(client, "kitchen art KAF16A", ean="MLB47063674")
+        assert len(first) == 1
+        assert route.call_count == 1
+        # Não deve usar alternateIds_Ean para códigos não numéricos
+        assert "ft=kitchen" in str(route.calls[0].request.url)
+
+        # Segunda chamada respeitando backoff não deve bater na Fast Shop novamente
+        second = await provider.search_all(
+            client, "kitchen art KAF16A", ean="MLB47063674", respect_backoff=True
+        )
+        assert second == []
+        assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_searxng_diversifies_domains_and_respects_higher_limit():
+    # 5 resultados do mesmo domínio + 2 de outro domínio -> deve limitar em 3 por domínio
+    results = [
+        {
+            "url": f"https://www.mercadolivre.com.br/air-fryer-kaf16a-{i}/p/MLB1000{i}",
+            "title": f"Air Fryer Kitchen Art KAF16A oferta {i}",
+            "content": f"Por R$ {400 + i},00",
+        }
+        for i in range(5)
+    ] + [
+        {
+            "url": f"https://www.magazineluiza.com.br/air-fryer-kaf16a-{i}/p/2000{i}/",
+            "title": f"Air Fryer Kitchen Art KAF16A Magalu {i}",
+            "content": f"Por R$ {410 + i},00",
+        }
+        for i in range(2)
+    ]
+    respx.get("http://searxng:8080/search").mock(
+        return_value=httpx.Response(200, json={"results": results})
+    )
+
+    provider = SearXNGDiscoveryProvider(
+        "http://searxng:8080",
+        priority_domains=["mercadolivre.com.br", "magazineluiza.com.br"],
+    )
+    assert provider.max_urls == 15
+    assert Settings().pw_max_discovered_urls_per_watch == 15
+
+    async with httpx.AsyncClient() as client:
+        res = await provider.discover(client, "kitchen art KAF16A")
+
+    urls = [u for u, _ in res.discovered_urls]
+    ml_urls = [u for u in urls if "mercadolivre.com.br" in u]
+    magalu_urls = [u for u in urls if "magazineluiza.com.br" in u]
+    assert len(ml_urls) == 3
+    assert len(magalu_urls) == 2
+
+

@@ -337,3 +337,151 @@ async def test_searxng_diversifies_domains_and_respects_higher_limit():
     assert len(magalu_urls) == 2
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_searxng_rejects_wrong_pack_counts_kits_and_out_of_stock_snippets():
+    respx.get("http://searxng:8080/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://www.drogasil.com.br/fralda-pom-pom-xxg-30-unidades.html",
+                        "title": "Fralda Pom Pom Protek XXG 30 Unidades",
+                        "content": "Por R$ 50,00 em oferta",
+                    },
+                    {
+                        "url": "https://www.drogaraia.com.br/fralda-pom-pom-xxg-18-unidades.html",
+                        "title": "Fralda Pom Pom Protek XXG 18 Unidades",
+                        "content": "Por R$ 28,90",
+                    },
+                    {
+                        "url": "https://www.amazon.com.br/Kit-2-Fraldas-Pom-Pom-XXG-50/dp/B09KIT0001",
+                        "title": "Kit 2 Pacotes Fralda Pom Pom Protek XXG 50 Unidades",
+                        "content": "Por R$ 119,90",
+                    },
+                    {
+                        "url": "https://www.paguemenos.com.br/fralda-pom-pom-xxg-50-unidades/p",
+                        "title": "Fralda Pom Pom Protek XXG 50 Unidades",
+                        "content": "Produto indisponível no momento — R$ 58,90",
+                    },
+                    {
+                        "url": "https://www.amazon.com.br/Fralda-Pom-Pom-XXG-50-Unidades/dp/B09OK00001",
+                        "title": "Fralda Pom Pom Protek Proteção de Mãe XXG 50 Unidades",
+                        "content": "Compre por R$ 64,90 com entrega rápida",
+                    },
+                ]
+            },
+        )
+    )
+
+    provider = SearXNGDiscoveryProvider(
+        "http://searxng:8080",
+        priority_domains=["amazon.com.br"],
+    )
+    async with httpx.AsyncClient() as client:
+        res = await provider.discover(client, "Pom Pom XXG 50")
+
+    assert res.status == CheckStatus.OK
+    urls = [u for u, _ in res.discovered_urls]
+    assert urls == ["https://www.amazon.com.br/Fralda-Pom-Pom-XXG-50-Unidades/dp/B09OK00001"]
+    assert len(res.offers) == 1
+    assert res.offers[0].price == Decimal("64.90")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_vtex_emits_separate_offers_per_sku_and_direct_url_detects_priceless_oos(tmp_path):
+    storage = Storage(tmp_path / "vtex_sku.db")
+    stores = [
+        CatalogStoreConfig(
+            name="Carrefour", platform=CatalogPlatform.VTEX, base_url="https://www.carrefour.com.br"
+        )
+    ]
+    respx.get("https://www.carrefour.com.br/api/catalog_system/pub/products/search").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "productName": "Fralda Pom Pom Protek",
+                    "link": "https://www.carrefour.com.br/fralda-pom-pom-protek/p",
+                    "items": [
+                        {
+                            "nameComplete": "Fralda Pom Pom Protek XXG 18 Unidades",
+                            "sellers": [
+                                {"commertialOffer": {"Price": 27.90, "AvailableQuantity": 5, "IsAvailable": True}}
+                            ],
+                        },
+                        {
+                            "nameComplete": "Fralda Pom Pom Protek XXG 50 Unidades",
+                            "sellers": [
+                                {"commertialOffer": {"Price": 64.90, "AvailableQuantity": 3, "IsAvailable": True}}
+                            ],
+                        },
+                        {
+                            "nameComplete": "Fralda Pom Pom Protek XXG 30 Unidades",
+                            "sellers": [
+                                {"commertialOffer": {"Price": 42.90, "AvailableQuantity": 0, "IsAvailable": False}}
+                            ],
+                        },
+                    ],
+                }
+            ],
+        )
+    )
+
+    cat_provider = PlatformCatalogProvider(storage, stores)
+    async with httpx.AsyncClient() as client:
+        results = await cat_provider.search_all(client, "Pom Pom XXG 50")
+
+    assert len(results) == 1
+    offers = results[0].offers
+    assert len(offers) == 3
+    by_title = {o.title: (o.price, o.in_stock) for o in offers}
+    assert by_title["Fralda Pom Pom Protek XXG 18 Unidades"] == (Decimal("27.90"), True)
+    assert by_title["Fralda Pom Pom Protek XXG 50 Unidades"] == (Decimal("64.90"), True)
+    assert by_title["Fralda Pom Pom Protek XXG 30 Unidades"] == (Decimal("42.90"), False)
+
+    # Página esgotada sem preço no HTML deve retornar OUT_OF_STOCK (e não PARSE_ERROR)
+    respx.get("https://www.amazon.com.br/dp/B09OOS0001").mock(
+        return_value=httpx.Response(
+            200,
+            text="<html><body><h1>Fralda Pom Pom XXG 50</h1><div id='availability'>Atualmente indisponível.</div></body></html>",
+        )
+    )
+    direct = DirectUrlProvider(storage, domain_selectors={})
+    async with httpx.AsyncClient() as client:
+        oos_res = await direct.fetch_url(client, "https://www.amazon.com.br/dp/B09OOS0001")
+    assert oos_res.status == CheckStatus.OUT_OF_STOCK
+    health = storage.get_domain_health("amazon.com.br")
+    assert health is not None and health.consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_mercadolivre_api_marks_paused_listing_out_of_stock(tmp_path):
+    storage = Storage(tmp_path / "ml_paused.db")
+    settings = Settings(ml_access_token="fake-token")
+    respx.get(ML_SEARCH_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Fralda Pom Pom Protek XXG 50 Unidades",
+                        "price": 59.90,
+                        "permalink": "https://produto.mercadolivre.com.br/MLB-999",
+                        "available_quantity": 5,
+                        "status": "paused",
+                    }
+                ]
+            },
+        )
+    )
+    provider = MercadoLivreApiProvider(settings, storage)
+    async with httpx.AsyncClient() as client:
+        res = await provider.search(client, "Pom Pom XXG 50")
+    assert len(res.offers) == 1
+    assert res.offers[0].in_stock is False
+
+

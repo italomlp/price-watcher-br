@@ -7,8 +7,20 @@ from urllib.parse import urlparse
 
 import httpx
 
+from price_watcher.matcher import (
+    build_variant_quoted_query,
+    extract_url_slug_text,
+    has_spec_conflict,
+    keyword_matches_text,
+    matches_product_query,
+)
 from price_watcher.models import CheckStatus, Offer, ProviderFetchResult
-from price_watcher.parser import extract_domain, extract_prices_from_snippet, normalize_text
+from price_watcher.parser import (
+    extract_domain,
+    extract_prices_from_snippet,
+    is_out_of_stock_text,
+    normalize_text,
+)
 
 # Domínios que não são lojas de produto (evita desperdiçar checagens em blogs/vídeos/suporte/comparadores)
 _IGNORED_DOMAINS = {
@@ -189,37 +201,56 @@ def _relevance_score(
     content: str,
     url: str,
     exclude_keywords: Optional[list[str]] = None,
+    include_keywords: Optional[list[str]] = None,
 ) -> int:
-    """Retorna score > 0 se o resultado corresponde à busca; 0 se for irrelevante/falso positivo."""
+    """Retorna score > 0 se o resultado corresponde à busca e parece disponível; 0 caso contrário."""
     norm_title = normalize_text(title or "")
     if norm_title in _GENERIC_NON_PRODUCT_TITLES:
         return 0
 
+    # Descarta resultados cujo título ou snippet já indica produto esgotado/indisponível/pausado
+    if is_out_of_stock_text(f"{title or ''} {content}"):
+        return 0
+
     for kw in exclude_keywords or []:
-        nkw = normalize_text(kw)
-        if nkw and nkw in norm_title:
+        if keyword_matches_text(kw, norm_title):
             return 0
 
-    title_url_text = normalize_text(f"{title or ''} {url}")
-    full_text = normalize_text(f"{title or ''} {content} {url}")
+    slug_text = extract_url_slug_text(url)
+    title_slug_text = normalize_text(f"{title or ''} {slug_text}")
+    full_text = normalize_text(f"{title or ''} {content} {slug_text}")
 
-    # EAN numérico exato encontrado no título/snippet/URL garante alta relevância
-    if is_numeric_ean(ean) and ean and ean.strip() in full_text:
+    for kw in include_keywords or []:
+        if not keyword_matches_text(kw, title_slug_text):
+            return 0
+
+    # EAN numérico exato encontrado no título/snippet/URL garante alta relevância,
+    # mas ainda respeita conflitos explícitos (ex.: kit indesejado ou variante divergente)
+    if is_numeric_ean(ean) and ean and ean.strip() in normalize_text(f"{title or ''} {content} {url}"):
+        if query and has_spec_conflict(query, title or "", url=url):
+            return 0
         return 30
+
+    # Validação semântica de variantes (quantidades com/sem "unidades", tamanhos, medidas e kits)
+    if query and not matches_product_query(query, title, url=url, content=content):
+        return 0
 
     tokens = _extract_query_tokens(query)
     if not tokens:
         return 1
 
     model_tokens = [t for t in tokens if _is_model_token(t)]
-    title_url_matches = [t for t in tokens if t in title_url_text]
-    full_matches = [t for t in tokens if t in full_text]
+    title_slug_tokens = set(_TOKEN_RE.findall(title_slug_text))
+    full_tokens = set(_TOKEN_RE.findall(full_text))
 
-    # Exige ao menos 1 termo significativo no título ou URL (evita páginas genéricas/aleatórias)
+    title_url_matches = [t for t in tokens if t in title_slug_tokens or (len(t) >= 4 and t in title_slug_text)]
+    full_matches = [t for t in tokens if t in full_tokens or (len(t) >= 4 and t in full_text)]
+
+    # Exige ao menos 1 termo significativo no título ou slug da URL (evita páginas genéricas/aleatórias)
     if not title_url_matches:
         return 0
 
-    model_matched = any(mt in full_text for mt in model_tokens)
+    model_matched = any(mt in full_tokens or mt in full_text for mt in model_tokens)
     min_needed = 1 if len(tokens) == 1 else max(2, math.ceil(len(tokens) * 0.5))
 
     if not model_matched and len(full_matches) < min_needed:
@@ -263,12 +294,17 @@ def _build_search_terms(query: str, ean: Optional[str] = None) -> list[str]:
     clean_query = (query or "").strip()
     clean_ean = (ean or "").strip() if ean else ""
     terms: list[str] = []
+    quoted_variant = build_variant_quoted_query(clean_query) if clean_query else None
 
     if is_numeric_ean(clean_ean):
         terms.append(f'"{clean_ean}" comprar')
-        if clean_query:
+        if quoted_variant:
+            terms.append(f"{quoted_variant} comprar preço")
+        elif clean_query:
             terms.append(f"{clean_query} comprar preço")
     else:
+        if quoted_variant:
+            terms.append(f"{quoted_variant} comprar preço")
         if clean_query:
             terms.append(f"{clean_query} comprar preço")
             terms.append(f'{clean_query} "R$"')
@@ -307,8 +343,13 @@ class SearXNGDiscoveryProvider:
         query: str,
         ean: Optional[str] = None,
         exclude_keywords: Optional[list[str]] = None,
+        include_keywords: Optional[list[str]] = None,
+        allowed_stores: Optional[list[str]] = None,
+        blocked_stores: Optional[list[str]] = None,
     ) -> ProviderFetchResult:
         search_terms = _build_search_terms(query, ean=ean)
+        allowed_norm = [normalize_text(s) for s in (allowed_stores or []) if s and s.strip()]
+        blocked_norm = [normalize_text(s) for s in (blocked_stores or []) if s and s.strip()]
 
         # Mapeia url -> (total_score, title, snippet_offer)
         candidates: dict[str, tuple[int, Optional[str], Optional[Offer]]] = {}
@@ -369,6 +410,14 @@ class SearXNGDiscoveryProvider:
                 if not url or not is_likely_product_url(url):
                     continue
 
+                domain = extract_domain(url)
+                norm_domain = normalize_text(domain)
+                norm_url = normalize_text(url)
+                if allowed_norm and not any(s in norm_domain or s in norm_url for s in allowed_norm):
+                    continue
+                if blocked_norm and any(s in norm_domain or s in norm_url for s in blocked_norm):
+                    continue
+
                 rel_score = _relevance_score(
                     query=query,
                     ean=ean,
@@ -376,11 +425,11 @@ class SearXNGDiscoveryProvider:
                     content=content,
                     url=url,
                     exclude_keywords=exclude_keywords,
+                    include_keywords=include_keywords,
                 )
                 if rel_score <= 0:
                     continue
 
-                domain = extract_domain(url)
                 priority_bonus = 6 if self._is_priority_domain(domain) else 0
 
                 snippet_prices = extract_prices_from_snippet(f"{title or ''} {content}")

@@ -15,7 +15,7 @@ from price_watcher.models import (
     ProviderFetchResult,
     utcnow,
 )
-from price_watcher.parser import extract_domain, parse_brl_price
+from price_watcher.parser import extract_domain, normalize_text, parse_brl_price
 from price_watcher.providers.base import DomainLimiter, detect_block_reason
 from price_watcher.storage import Storage
 
@@ -144,9 +144,7 @@ class PlatformCatalogProvider:
         offers: list[Offer] = []
         if isinstance(products, list):
             for prod in products[:15]:
-                offer = _parse_vtex_product(prod, store)
-                if offer is not None:
-                    offers.append(offer)
+                offers.extend(_parse_vtex_product_offers(prod, store))
 
         self.storage.record_domain_success(domain)
         return ProviderFetchResult(
@@ -309,7 +307,8 @@ class PlatformCatalogProvider:
                         price=val,
                         store=store.name,
                         url=str(prod.get("permalink") or store.base_url),
-                        in_stock=bool(prod.get("is_in_stock", True)),
+                        in_stock=bool(prod.get("is_in_stock", True))
+                    and bool(prod.get("is_purchasable", True)),
                         provider=f"woocommerce:{store.name}",
                     )
                 )
@@ -323,18 +322,33 @@ class PlatformCatalogProvider:
         )
 
 
-def _parse_vtex_product(prod: dict[str, Any], store: CatalogStoreConfig) -> Optional[Offer]:
-    title = str(prod.get("productName") or prod.get("productTitle") or "").strip()
+def _parse_vtex_product_offers(prod: dict[str, Any], store: CatalogStoreConfig) -> list[Offer]:
+    """Extrai uma oferta por SKU/variação de produto VTEX, preservando nome e estoque individuais."""
+    base_title = str(prod.get("productName") or prod.get("productTitle") or "").strip()
     link = str(prod.get("link") or "").strip()
     if not link and prod.get("linkText"):
         link = f"{store.base_url}/{quote(str(prod['linkText']))}/p"
-    if not title or not link:
-        return None
+    if not base_title or not link:
+        return []
 
-    best_price: Optional[Decimal] = None
-    in_stock = False
-
+    norm_base = normalize_text(base_title)
+    offers: list[Offer] = []
     for item in prod.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        item_full = str(item.get("nameComplete") or "").strip()
+        item_short = str(item.get("name") or "").strip()
+        if item_full and norm_base in normalize_text(item_full):
+            sku_title = item_full
+        elif item_short and normalize_text(item_short) not in norm_base:
+            sku_title = f"{base_title} {item_short}".strip()
+        elif item_full:
+            sku_title = f"{base_title} {item_full}".strip()
+        else:
+            sku_title = base_title
+
+        best_price: Optional[Decimal] = None
+        in_stock = False
         for seller in item.get("sellers") or []:
             comm = seller.get("commertialOffer") or {}
             qty = int(comm.get("AvailableQuantity") or 0)
@@ -344,20 +358,33 @@ def _parse_vtex_product(prod: dict[str, Any], store: CatalogStoreConfig) -> Opti
                 continue
             available = qty > 0 and bool(comm.get("IsAvailable", True))
             if available:
-                in_stock = True
-                if best_price is None or price < best_price:
+                if not in_stock or best_price is None or price < best_price:
                     best_price = price
-            elif best_price is None:
+                in_stock = True
+            elif not in_stock and (best_price is None or price < best_price):
                 best_price = price
 
-    if best_price is None:
-        return None
+        if best_price is None:
+            continue
 
-    return Offer(
-        title=title,
-        price=best_price,
-        store=store.name,
-        url=link,
-        in_stock=in_stock,
-        provider=f"vtex:{store.name}",
-    )
+        offers.append(
+            Offer(
+                title=sku_title,
+                price=best_price,
+                store=store.name,
+                url=link,
+                in_stock=in_stock,
+                provider=f"vtex:{store.name}",
+            )
+        )
+
+    return offers
+
+
+def _parse_vtex_product(prod: dict[str, Any], store: CatalogStoreConfig) -> Optional[Offer]:
+    offers = _parse_vtex_product_offers(prod, store)
+    if not offers:
+        return None
+    in_stock = [o for o in offers if o.in_stock]
+    pool = in_stock or offers
+    return min(pool, key=lambda o: o.price)

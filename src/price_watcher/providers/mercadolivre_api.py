@@ -206,7 +206,8 @@ class MercadoLivreApiProvider:
                 continue
             seen_urls.add(permalink)
             avail_qty = item.get("available_quantity")
-            in_stock = True if avail_qty is None else int(avail_qty) > 0
+            item_status = str(item.get("status") or "active").lower()
+            in_stock = item_status == "active" and (True if avail_qty is None else int(avail_qty) > 0)
             offers.append(
                 Offer(
                     title=title,

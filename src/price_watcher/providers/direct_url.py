@@ -5,7 +5,7 @@ from typing import Optional
 import httpx
 
 from price_watcher.models import CheckStatus, ProviderFetchResult, utcnow
-from price_watcher.parser import extract_domain, extract_from_html
+from price_watcher.parser import extract_domain, extract_from_html, is_html_out_of_stock
 from price_watcher.providers.base import DomainLimiter, detect_block_reason
 from price_watcher.storage import Storage
 
@@ -100,6 +100,13 @@ class DirectUrlProvider:
             provider="direct_url",
         )
         if offer is None:
+            if is_html_out_of_stock(resp.text):
+                self.storage.record_domain_success(domain)
+                return ProviderFetchResult(
+                    status=CheckStatus.OUT_OF_STOCK,
+                    provider="direct_url",
+                    domain=domain,
+                )
             msg = f"Preço não encontrado no HTML/JSON-LD de {domain}"
             self.storage.record_domain_failure(domain, CheckStatus.PARSE_ERROR, msg)
             return ProviderFetchResult(

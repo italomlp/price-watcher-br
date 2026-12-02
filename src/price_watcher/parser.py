@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
-from price_watcher.models import Offer, WatchItem
+from price_watcher.matcher import (
+    keyword_matches_text,
+    matches_product_query,
+    normalize_text,
+)
+from price_watcher.models import Offer, WatchItem, WatchMode
 
 # Captura valores no formato brasileiro ou internacional após R$ ou isolados
 _BRL_SNIPPET_RE = re.compile(
@@ -26,18 +30,82 @@ _OUT_OF_STOCK_TERMS = (
     "discontinued",
     "soldout",
     "sold out",
+    "unavailable",
+    "paused",
+    "pausado",
     "esgotado",
     "indisponivel",
+    "nao disponivel",
     "produto indisponivel",
+    "produto esgotado",
+    "sem estoque",
+    "fora de estoque",
     "avise-me quando chegar",
+    "avise me quando chegar",
 )
 
+# Frases inequívocas de indisponibilidade do produto (usadas no corpo HTML principal e snippets)
+_OUT_OF_STOCK_PHRASES = (
+    "anuncio pausado",
+    "publicacao pausada",
+    "este anuncio esta pausado",
+    "produto esgotado",
+    "produto indisponivel",
+    "item indisponivel",
+    "item esgotado",
+    "atualmente indisponivel",
+    "temporariamente indisponivel",
+    "temporariamente esgotado",
+    "nao sabemos quando ou se este item estara disponivel",
+    "estoque esgotado",
+    "sem estoque",
+    "fora de estoque",
+    "esgotado no momento",
+    "indisponivel no momento",
+    "avise-me quando chegar",
+    "avise me quando chegar",
+    "ops! este produto acabou",
+    "este produto acabou",
+    "out of stock",
+    "sold out",
+    "outofstock",
+    "soldout",
+)
 
-def normalize_text(text: str) -> str:
-    """Remove acentos, converte para minúsculas e normaliza espaços."""
-    decomposed = unicodedata.normalize("NFKD", text or "")
-    without_accents = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return re.sub(r"\s+", " ", without_accents).strip().lower()
+_NON_STOCK_UNAVAILABLE_RE = re.compile(
+    r"\b(?:frete|retirada|entrega|parcelamento|cupom|envio|cep)\s+(?:esta\s+)?(?:temporariamente\s+)?indisponivel\b"
+)
+
+_OOS_BUYBOX_SELECTORS = (
+    "#availability",
+    "#outOfStock",
+    ".ui-pdp-stock-information",
+    ".ui-pdp-buybox__quantity__available",
+    "[class*='out-of-stock']",
+    "[class*='outOfStock']",
+    "[class*='product-unavailable']",
+    "[class*='unavailable-product']",
+    "[class*='esgotado']",
+    "[data-testid*='out-of-stock']",
+    "[data-testid*='unavailable']",
+    "[data-testid*='availability']",
+)
+
+_RELATED_CONTAINER_HINTS = (
+    "carousel",
+    "related",
+    "similar",
+    "recommend",
+    "vitrine",
+    "shelf",
+    "cross-sell",
+    "crosssell",
+    "also-bought",
+    "suggestions",
+    "sugestoes",
+    "relacionados",
+    "similares",
+)
 
 
 def extract_domain(url: str) -> str:
@@ -124,7 +192,138 @@ def _is_out_of_stock_value(value: Any) -> bool:
     if isinstance(value, bool):
         return not value
     norm = normalize_text(str(value))
+    norm = _NON_STOCK_UNAVAILABLE_RE.sub(" ", norm)
     return any(term in norm for term in _OUT_OF_STOCK_TERMS)
+
+
+def is_out_of_stock_text(text: Optional[str]) -> bool:
+    """Detecta indicação clara de produto sem estoque/esgotado em texto ou snippet."""
+    norm = normalize_text(text or "")
+    if not norm:
+        return False
+    norm = _NON_STOCK_UNAVAILABLE_RE.sub(" ", norm)
+    if any(phrase in norm for phrase in _OUT_OF_STOCK_PHRASES):
+        return True
+    if re.search(r"(?<!nao\s)\besgotado\b", norm):
+        return True
+    return False
+
+
+def _is_in_related_container(tag: Tag) -> bool:
+    cur: Optional[Tag] = tag
+    while cur is not None and isinstance(cur, Tag):
+        if cur.name in ("footer", "aside", "nav"):
+            return True
+        classes = " ".join(cur.get("class") or []).lower()
+        el_id = str(cur.get("id") or "").lower()
+        combined = f"{classes} {el_id}"
+        if any(hint in combined for hint in _RELATED_CONTAINER_HINTS):
+            return True
+        cur = cur.parent if isinstance(cur.parent, Tag) else None
+    return False
+
+
+def _extract_json_ld_availability_flags(soup: BeautifulSoup) -> list[bool]:
+    """Extrai flags de disponibilidade (True=em estoque, False=esgotado) de nós Product/Offer em JSON-LD."""
+    flags: list[bool] = []
+
+    def walk_offers(offers_field: Any) -> None:
+        if offers_field is None:
+            return
+        items = offers_field if isinstance(offers_field, list) else [offers_field]
+        for offer in items:
+            if not isinstance(offer, dict):
+                continue
+            if "offers" in offer and isinstance(offer["offers"], (list, dict)):
+                walk_offers(offer["offers"])
+            if "availability" in offer and offer["availability"] not in (None, ""):
+                flags.append(not _is_out_of_stock_value(offer["availability"]))
+
+    scripts = soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)})
+    for script in scripts:
+        content = (script.string or script.get_text() or "").strip()
+        if not content:
+            continue
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        for node in _iter_json_ld_nodes(parsed):
+            node_type = node.get("@type")
+            types = node_type if isinstance(node_type, list) else [node_type]
+            types_lower = {str(t).lower() for t in types if t}
+            if "product" in types_lower:
+                walk_offers(node.get("offers"))
+            elif "offer" in types_lower or "aggregateoffer" in types_lower:
+                walk_offers(node)
+    return flags
+
+
+def _is_soup_out_of_stock(soup: BeautifulSoup) -> bool:
+    """Detecta produto esgotado/indisponível combinando metadados, buybox e texto visível principal."""
+    # 1. Metadados estruturados (JSON-LD e meta tags)
+    ld_flags = _extract_json_ld_availability_flags(soup)
+    if ld_flags and not any(ld_flags):
+        return True
+
+    avail_tag = soup.find("meta", property="product:availability") or soup.find(
+        attrs={"itemprop": "availability"}
+    )
+    if avail_tag:
+        avail_raw = (
+            avail_tag.get("content")
+            or avail_tag.get("href")
+            or avail_tag.get_text(" ", strip=True)
+        )
+        if _is_out_of_stock_value(avail_raw):
+            return True
+
+    # 2. Elementos específicos de disponibilidade/buybox
+    for selector in _OOS_BUYBOX_SELECTORS:
+        try:
+            elements = soup.select(selector)
+        except Exception:
+            elements = []
+        for el in elements:
+            if _is_in_related_container(el):
+                continue
+            el_text = el.get_text(" ", strip=True)
+            if not el_text or len(el_text) > 400:
+                continue
+            if _is_out_of_stock_value(el_text):
+                return True
+
+    # 3. Texto visível principal (ignorando scripts, estilos, rodapé e carrosséis de relacionados)
+    body = soup.body or soup
+    visible_chunks: list[str] = []
+    for node in body.find_all(string=True):
+        parent = node.parent
+        if not isinstance(parent, Tag):
+            continue
+        if parent.name in ("script", "style", "noscript", "template", "svg", "title"):
+            continue
+        text = str(node).strip()
+        if not text:
+            continue
+        if _is_in_related_container(parent):
+            continue
+        visible_chunks.append(text)
+
+    if visible_chunks:
+        visible_norm = normalize_text(" ".join(visible_chunks))
+        visible_norm = _NON_STOCK_UNAVAILABLE_RE.sub(" ", visible_norm)
+        if any(phrase in visible_norm for phrase in _OUT_OF_STOCK_PHRASES):
+            return True
+
+    return False
+
+
+def is_html_out_of_stock(html: str) -> bool:
+    """Verifica se uma página HTML de produto indica item esgotado/indisponível/pausado."""
+    if not html:
+        return False
+    soup = BeautifulSoup(html, "lxml")
+    return _is_soup_out_of_stock(soup)
 
 
 def _iter_json_ld_nodes(data: Any):
@@ -249,6 +448,16 @@ def _extract_from_next_data(soup: BeautifulSoup) -> Optional[tuple[Optional[str]
                     if not obj[stock_key]:
                         in_stock = False
 
+            for oos_key in ("outOfStock", "isOutOfStock"):
+                if oos_key in obj and isinstance(obj[oos_key], bool):
+                    if obj[oos_key]:
+                        in_stock = False
+
+            for status_key in ("availability", "stockStatus"):
+                if status_key in obj and isinstance(obj[status_key], str):
+                    if _is_out_of_stock_value(obj[status_key]):
+                        in_stock = False
+
             for v in obj.values():
                 walk(v)
         elif isinstance(obj, list):
@@ -317,6 +526,7 @@ def extract_from_html(
     soup = BeautifulSoup(html, "lxml")
     domain = extract_domain(url)
     fallback_title = _page_title(soup) or domain
+    page_oos = _is_soup_out_of_stock(soup)
 
     # 1. Seletores CSS específicos do domínio (ex.: capturar preço no Pix)
     if css_selectors:
@@ -333,7 +543,7 @@ def extract_from_html(
                         price=price,
                         store=domain,
                         url=url,
-                        in_stock=True,
+                        in_stock=not page_oos,
                         provider=f"{provider}:css",
                     )
 
@@ -346,7 +556,7 @@ def extract_from_html(
             price=price,
             store=domain,
             url=url,
-            in_stock=in_stock,
+            in_stock=in_stock and not page_oos,
             provider=f"{provider}:jsonld",
         )
 
@@ -359,7 +569,7 @@ def extract_from_html(
             price=price,
             store=domain,
             url=url,
-            in_stock=in_stock,
+            in_stock=in_stock and not page_oos,
             provider=f"{provider}:next_data",
         )
 
@@ -372,7 +582,7 @@ def extract_from_html(
             price=price,
             store=domain,
             url=url,
-            in_stock=in_stock,
+            in_stock=in_stock and not page_oos,
             provider=f"{provider}:meta",
         )
 
@@ -385,7 +595,7 @@ def extract_from_html(
             price=price,
             store=domain,
             url=url,
-            in_stock=in_stock,
+            in_stock=in_stock and not page_oos,
             provider=f"{provider}:embedded",
         )
 
@@ -434,22 +644,23 @@ def _extract_from_embedded_store_scripts(
     return None
 
 
-def matches_filters(offer: Offer, watch: WatchItem) -> bool:
-    """Valida preço mínimo, palavras obrigatórias/bloqueadas e filtros de loja."""
-    if watch.min_price is not None and offer.price < watch.min_price:
-        return False
-
+def matches_watch_identity(offer: Offer, watch: WatchItem) -> bool:
+    """
+    Valida se a oferta corresponde ao produto e filtros do watch (sem checar min_price):
+    - palavras obrigatórias/bloqueadas (com fronteira de palavra em termos numéricos/curtos)
+    - lojas permitidas/bloqueadas
+    - matching semântico de variantes e rejeição automática de kits em WatchMode.SEARCH
+    """
     norm_title = normalize_text(offer.title)
     norm_store = normalize_text(offer.store)
     norm_url = normalize_text(offer.url)
 
     for kw in watch.include_keywords:
-        if normalize_text(kw) not in norm_title:
+        if not keyword_matches_text(kw, norm_title):
             return False
 
     for kw in watch.exclude_keywords:
-        nkw = normalize_text(kw)
-        if nkw and nkw in norm_title:
+        if keyword_matches_text(kw, norm_title):
             return False
 
     if watch.allowed_stores:
@@ -462,4 +673,16 @@ def matches_filters(offer: Offer, watch: WatchItem) -> bool:
         if any(s in norm_store or s in norm_url for s in blocked_norm):
             return False
 
+    if watch.mode == WatchMode.SEARCH:
+        if not matches_product_query(watch.query_or_url, offer.title, url=offer.url):
+            return False
+
     return True
+
+
+def matches_filters(offer: Offer, watch: WatchItem) -> bool:
+    """Valida preço mínimo, identidade/variantes do produto, palavras e filtros de loja."""
+    if watch.min_price is not None and offer.price < watch.min_price:
+        return False
+
+    return matches_watch_identity(offer, watch)

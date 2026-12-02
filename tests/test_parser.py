@@ -136,3 +136,58 @@ def test_extract_from_html_opengraph_fallback():
     assert offer.price == Decimal("549.90")
     assert offer.in_stock is False
     assert offer.provider == "direct_url:meta"
+
+
+def test_extract_from_html_css_selector_detects_out_of_stock_signals():
+    # Amazon-style: preço presente em seletor CSS, mas buybox informa "Atualmente indisponível"
+    html_amazon = """
+    <html><head>
+      <meta property="og:title" content="Fralda Pom Pom Protek XXG 50 Unidades" />
+    </head><body>
+      <span class="a-price"><span class="a-offscreen">R$ 69,90</span></span>
+      <div id="availability"><span>Atualmente indisponível. Não sabemos quando ou se este item estará disponível novamente.</span></div>
+    </body></html>
+    """
+    offer = extract_from_html(
+        html_amazon,
+        "https://www.amazon.com.br/dp/B09XYZ1234",
+        css_selectors=[".a-price .a-offscreen"],
+    )
+    assert offer is not None
+    assert offer.in_stock is False
+
+    # ML-style: anúncio pausado
+    html_ml = """
+    <html><head><title>Fralda Pom Pom XXG 50 Unidades</title></head><body>
+      <div class="ui-pdp-price__second-line"><span class="andes-money-amount__fraction">64</span></div>
+      <div class="andes-message">Anúncio pausado</div>
+    </body></html>
+    """
+    offer_ml = extract_from_html(
+        html_ml,
+        "https://www.mercadolivre.com.br/fralda-pom-pom-xxg-50/p/MLB123456",
+        css_selectors=[".ui-pdp-price__second-line .andes-money-amount__fraction"],
+    )
+    assert offer_ml is not None
+    assert offer_ml.in_stock is False
+
+
+def test_extract_from_html_ignores_out_of_stock_inside_related_carousel():
+    html = """
+    <html><head>
+      <script type="application/ld+json">
+      {"@type": "Product", "name": "Fralda Pom Pom Protek XXG 50 Unidades",
+       "offers": {"@type": "Offer", "price": "67.90", "availability": "https://schema.org/InStock"}}
+      </script>
+    </head><body>
+      <h1>Fralda Pom Pom Protek XXG 50 Unidades</h1>
+      <button>Comprar agora</button>
+      <section class="related-products-carousel">
+        <div class="card"><span>Fralda Pom Pom XXG 30 Unidades</span><span>Produto esgotado</span></div>
+      </section>
+    </body></html>
+    """
+    offer = extract_from_html(html, "https://www.farmacia.com.br/fralda-pom-pom-xxg-50")
+    assert offer is not None
+    assert offer.in_stock is True
+    assert offer.price == Decimal("67.90")

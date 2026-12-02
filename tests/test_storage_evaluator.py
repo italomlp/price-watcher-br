@@ -179,3 +179,116 @@ async def test_engine_rediscovery_prunes_stale_urls_and_snippet_fallback(tmp_pat
     assert "https://www.lojapinada.com.br/kaf16a" in urls
     assert "https://www.mercadolivre.com.br/air-fryer-kitchen-art-kaf16a/p/MLB47063674" in urls
 
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_engine_disables_mismatched_and_oos_urls_and_drops_stale_snippet(tmp_path):
+    storage = Storage(tmp_path / "engine_diapers.db")
+    settings = Settings(
+        pw_db_path=str(tmp_path / "engine_diapers.db"),
+        searxng_url="http://searxng:8080",
+        searxng_enabled=True,
+    )
+    engine = PriceWatchEngine(settings, YamlAppConfig(catalog_stores=[]), storage)
+
+    watch = storage.create_watch(
+        WatchCreate(
+            name="Pom Pom XXG 50",
+            mode=WatchMode.SEARCH,
+            query_or_url="Pom Pom XXG 50",
+            target_price=Decimal("65.00"),
+        )
+    )
+
+    # URL antiga salva com variante errada (30 unidades) -> deve ser desabilitada antes mesmo do fetch
+    old_wrong = storage.upsert_discovered_url(
+        watch.id,
+        "https://www.drogasil.com.br/fralda-pom-pom-xxg-30-unidades",
+        title="Fralda Pom Pom Protek XXG 30 Unidades",
+    )
+    # URL fixada manualmente -> nunca deve ser desabilitada automaticamente
+    pinned_oos = storage.upsert_discovered_url(
+        watch.id,
+        "https://www.lojapinada.com.br/fralda-pom-pom-xxg-50",
+        title="Fralda Pom Pom Protek XXG 50 Unidades",
+    )
+    storage.toggle_discovered_url(pinned_oos.id, pinned=True)
+
+    # SearXNG retorna duas URLs aparentando ser 50 unidades com preço no snippet:
+    # 1) Uma que ao abrir o HTML real está ESGOTADA (snippet dela NÃO pode vencer!)
+    # 2) Uma que ao abrir o HTML real é 18 unidades (título no snippet era genérico)
+    respx.get("http://searxng:8080/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://www.farmaciaa.com.br/fralda-pom-pom-xxg-50-unidades",
+                        "title": "Fralda Pom Pom Protek XXG 50 Unidades",
+                        "content": "Por R$ 55,00",
+                    },
+                    {
+                        "url": "https://www.farmaciab.com.br/fralda-pom-pom-xxg-50-unidades",
+                        "title": "Fralda Pom Pom Protek XXG 50 Unidades",
+                        "content": "Por R$ 29,90",
+                    },
+                ]
+            },
+        )
+    )
+    route_old_wrong = respx.get("https://www.drogasil.com.br/fralda-pom-pom-xxg-30-unidades").mock(
+        return_value=httpx.Response(200, text="<html></html>")
+    )
+    respx.get("https://www.lojapinada.com.br/fralda-pom-pom-xxg-50").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html><head>
+              <script type="application/ld+json">
+              {"@type": "Product", "name": "Fralda Pom Pom Protek XXG 50 Unidades",
+               "offers": {"@type": "Offer", "price": "61.90", "availability": "https://schema.org/OutOfStock"}}
+              </script>
+            </head><body></body></html>
+            """,
+        )
+    )
+    respx.get("https://www.farmaciaa.com.br/fralda-pom-pom-xxg-50-unidades").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html><head><title>Fralda Pom Pom Protek XXG 50 Unidades</title></head>
+            <body><div id="availability">Produto esgotado no momento</div></body></html>
+            """,
+        )
+    )
+    respx.get("https://www.farmaciab.com.br/fralda-pom-pom-xxg-50-unidades").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html><head>
+              <script type="application/ld+json">
+              {"@type": "Product", "name": "Fralda Pom Pom Protek XXG 18 Unidades",
+               "offers": {"@type": "Offer", "price": "29.90", "availability": "https://schema.org/InStock"}}
+              </script>
+            </head><body></body></html>
+            """,
+        )
+    )
+
+    summary = await engine.check_watch(watch, force_discovery=False, respect_backoff=False)
+    assert summary.status == CheckStatus.OUT_OF_STOCK
+    assert summary.best_offer is None
+    assert summary.alert_sent is False
+    # A URL antiga de 30 unidades não deveria nem ter sido acessada
+    assert route_old_wrong.call_count == 0
+
+    urls_by_url = {u.url: u for u in storage.list_discovered_urls(watch.id)}
+    assert urls_by_url[old_wrong.url].enabled is False
+    assert urls_by_url["https://www.farmaciaa.com.br/fralda-pom-pom-xxg-50-unidades"].enabled is False
+    assert urls_by_url["https://www.farmaciaa.com.br/fralda-pom-pom-xxg-50-unidades"].last_status == CheckStatus.OUT_OF_STOCK
+    assert urls_by_url["https://www.farmaciaa.com.br/fralda-pom-pom-xxg-50-unidades"].last_price is None
+    assert urls_by_url["https://www.farmaciab.com.br/fralda-pom-pom-xxg-50-unidades"].enabled is False
+    # URL fixada continua habilitada aguardando reposição
+    assert urls_by_url[pinned_oos.url].enabled is True
+    assert urls_by_url[pinned_oos.url].last_status == CheckStatus.OUT_OF_STOCK
+

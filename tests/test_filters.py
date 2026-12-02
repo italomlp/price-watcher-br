@@ -86,3 +86,65 @@ def test_filters_allowed_stores():
     )
     assert matches_filters(ok_offer, watch) is True
     assert matches_filters(other_store, watch) is False
+
+
+def test_filters_enforce_variant_counts_and_reject_kits_for_search_watch():
+    watch_50 = _make_watch(
+        name="Fralda Pom Pom XXG 50",
+        query_or_url="Pom Pom XXG 50",
+        target_price=Decimal("65.00"),
+        min_price=None,
+        include_keywords=[],
+        exclude_keywords=[],
+        blocked_stores=[],
+    )
+
+    ok_50 = Offer(
+        title="Fralda Pom Pom Protek XXG 50 Unidades",
+        price=Decimal("62.90"),
+        store="drogasil.com.br",
+        url="https://www.drogasil.com.br/fralda-pom-pom-xxg-50",
+    )
+    wrong_30 = Offer(
+        title="Fralda Pom Pom Protek XXG 30 Unidades",
+        price=Decimal("39.90"),
+        store="drogasil.com.br",
+        url="https://www.drogasil.com.br/fralda-pom-pom-xxg-30",
+    )
+    wrong_18 = Offer(
+        title="Fralda Pom Pom Protek XXG 18 Unidades",
+        price=Decimal("25.90"),
+        store="drogasil.com.br",
+        url="https://www.drogasil.com.br/fralda-pom-pom-xxg-18",
+    )
+    kit_2 = Offer(
+        title="Kit 2 Pacotes Fralda Pom Pom Protek XXG 50 Unidades",
+        price=Decimal("119.90"),
+        store="amazon.com.br",
+        url="https://www.amazon.com.br/dp/B09KIT1234",
+    )
+
+    assert matches_filters(ok_50, watch_50) is True
+    assert matches_filters(wrong_30, watch_50) is False
+    assert matches_filters(wrong_18, watch_50) is False
+    assert matches_filters(kit_2, watch_50) is False
+
+
+def test_filters_url_mode_does_not_reject_by_query_string():
+    watch_url = _make_watch(
+        name="Produto URL",
+        mode=WatchMode.URL,
+        query_or_url="https://www.kabum.com.br/produto/380745/ssd",
+        target_price=Decimal("350.00"),
+        min_price=None,
+        include_keywords=[],
+        exclude_keywords=[],
+        blocked_stores=[],
+    )
+    offer = Offer(
+        title="SSD Kingston NV2 1TB",
+        price=Decimal("320.00"),
+        store="kabum.com.br",
+        url="https://www.kabum.com.br/produto/380745/ssd",
+    )
+    assert matches_filters(offer, watch_url) is True

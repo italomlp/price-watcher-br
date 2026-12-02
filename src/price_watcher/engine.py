@@ -9,8 +9,10 @@ import httpx
 
 from price_watcher.config import Settings, YamlAppConfig
 from price_watcher.evaluator import AlertEvaluator
-from price_watcher.models import CheckStatus, Offer, WatchItem, WatchMode, utcnow
+from price_watcher.matcher import has_spec_conflict, keyword_matches_text, normalize_text
+from price_watcher.models import CheckStatus, DiscoveredUrl, Offer, WatchItem, WatchMode, utcnow
 from price_watcher.notifier import Notifier
+from price_watcher.parser import is_out_of_stock_text, matches_watch_identity
 from price_watcher.providers.base import DomainLimiter, build_http_client
 from price_watcher.providers.direct_url import DirectUrlProvider
 from price_watcher.providers.mercadolivre_api import MercadoLivreApiProvider
@@ -170,6 +172,32 @@ class PriceWatchEngine:
             errors=errors,
         )
 
+    def _has_tracked_url_conflict(self, watch: WatchItem, item: DiscoveredUrl) -> bool:
+        """Verifica se uma URL salva já conflita explicitamente com os critérios do watch."""
+        norm_domain = normalize_text(item.domain)
+        norm_url = normalize_text(item.url)
+        if watch.allowed_stores:
+            allowed_norm = [normalize_text(s) for s in watch.allowed_stores]
+            if not any(s in norm_domain or s in norm_url for s in allowed_norm):
+                return True
+        if watch.blocked_stores:
+            blocked_norm = [normalize_text(s) for s in watch.blocked_stores]
+            if any(s in norm_domain or s in norm_url for s in blocked_norm):
+                return True
+
+        title = item.title or ""
+        if title:
+            if is_out_of_stock_text(title):
+                return True
+            norm_title = normalize_text(title)
+            for kw in watch.exclude_keywords:
+                if keyword_matches_text(kw, norm_title):
+                    return True
+
+        if has_spec_conflict(watch.query_or_url, title, url=item.url):
+            return True
+        return False
+
     async def _check_search_watch(
         self,
         watch: WatchItem,
@@ -182,6 +210,8 @@ class PriceWatchEngine:
         discovered_count = 0
         ran_discovery = False
         had_blocked = False
+        had_out_of_stock = False
+        invalid_or_oos_urls: set[str] = set()
 
         # 1. API Oficial do Mercado Livre (gratuita se configurada)
         if self.ml_api.enabled:
@@ -211,6 +241,9 @@ class PriceWatchEngine:
                 watch.query_or_url,
                 ean=watch.ean,
                 exclude_keywords=watch.exclude_keywords,
+                include_keywords=watch.include_keywords,
+                allowed_stores=watch.allowed_stores,
+                blocked_stores=watch.blocked_stores,
             )
             if sx_res.error_message:
                 errors.append(sx_res.error_message)
@@ -227,26 +260,73 @@ class PriceWatchEngine:
         # 4. Verifica diretamente as URLs descobertas ativas (a cada 10 min, custo zero)
         tracked_urls = self.storage.list_discovered_urls(watch.id, only_enabled=True)
         for item in tracked_urls[: self.settings.pw_max_discovered_urls_per_watch]:
+            if not item.pinned and self._has_tracked_url_conflict(watch, item):
+                self.storage.toggle_discovered_url(item.id, enabled=False)
+                invalid_or_oos_urls.add(item.url)
+                continue
+
             url_res = await self.direct_url.fetch_url(
                 client, item.url, respect_backoff=respect_backoff
             )
             if url_res.offers:
                 offer = url_res.offers[0]
-                all_offers.append(offer)
-                self.storage.update_discovered_url_result(
-                    item.id, url_res.status, price=offer.price, title=offer.title
-                )
+                if not matches_watch_identity(offer, watch):
+                    invalid_or_oos_urls.add(item.url)
+                    invalid_or_oos_urls.add(offer.url)
+                    self.storage.update_discovered_url_result(
+                        item.id, CheckStatus.NO_RESULTS, title=offer.title, clear_price=True
+                    )
+                    if not item.pinned:
+                        self.storage.toggle_discovered_url(item.id, enabled=False)
+                elif not offer.in_stock or url_res.status == CheckStatus.OUT_OF_STOCK:
+                    had_out_of_stock = True
+                    invalid_or_oos_urls.add(item.url)
+                    invalid_or_oos_urls.add(offer.url)
+                    all_offers.append(offer)
+                    self.storage.update_discovered_url_result(
+                        item.id, CheckStatus.OUT_OF_STOCK, title=offer.title, clear_price=True
+                    )
+                    if not item.pinned:
+                        self.storage.toggle_discovered_url(item.id, enabled=False)
+                else:
+                    all_offers.append(offer)
+                    self.storage.update_discovered_url_result(
+                        item.id, url_res.status, price=offer.price, title=offer.title
+                    )
             else:
-                self.storage.update_discovered_url_result(item.id, url_res.status)
-                if url_res.status == CheckStatus.BLOCKED:
-                    had_blocked = True
-                if url_res.error_message:
-                    errors.append(url_res.error_message)
+                if url_res.status == CheckStatus.OUT_OF_STOCK:
+                    had_out_of_stock = True
+                    invalid_or_oos_urls.add(item.url)
+                    self.storage.update_discovered_url_result(
+                        item.id, CheckStatus.OUT_OF_STOCK, clear_price=True
+                    )
+                    if not item.pinned:
+                        self.storage.toggle_discovered_url(item.id, enabled=False)
+                else:
+                    self.storage.update_discovered_url_result(item.id, url_res.status)
+                    if url_res.status == CheckStatus.BLOCKED:
+                        had_blocked = True
+                    if url_res.error_message:
+                        errors.append(url_res.error_message)
+
+        # Remove snippets antigos de URLs já confirmadas como incompatíveis ou sem estoque
+        if invalid_or_oos_urls:
+            all_offers = [
+                o
+                for o in all_offers
+                if not (o.is_snippet_hint and o.url in invalid_or_oos_urls)
+            ]
+
+        if any(not o.in_stock and matches_watch_identity(o, watch) for o in all_offers):
+            had_out_of_stock = True
 
         # 5. Fallback: se todas as URLs diretas falharam/foram bloqueadas numa checagem manual,
         # consulta snippets do SearXNG para obter pistas de preço e novas lojas sem bloqueio
+        has_valid_in_stock = any(
+            o.in_stock and matches_watch_identity(o, watch) for o in all_offers
+        )
         if (
-            not all_offers
+            not has_valid_in_stock
             and had_blocked
             and not ran_discovery
             and not respect_backoff
@@ -258,14 +338,20 @@ class PriceWatchEngine:
                 watch.query_or_url,
                 ean=watch.ean,
                 exclude_keywords=watch.exclude_keywords,
+                include_keywords=watch.include_keywords,
+                allowed_stores=watch.allowed_stores,
+                blocked_stores=watch.blocked_stores,
             )
             if sx_fallback.error_message:
                 errors.append(sx_fallback.error_message)
-            all_offers.extend(sx_fallback.offers)
+            for offer in sx_fallback.offers:
+                if offer.url not in invalid_or_oos_urls:
+                    all_offers.append(offer)
             if watch.auto_track_discovered_urls:
                 for url, title in sx_fallback.discovered_urls:
-                    self.storage.upsert_discovered_url(watch.id, url, title=title)
-                    discovered_count += 1
+                    if url not in invalid_or_oos_urls:
+                        self.storage.upsert_discovered_url(watch.id, url, title=title)
+                        discovered_count += 1
 
         # Remove mensagens de erro duplicadas preservando ordem
         dedup_errors: list[str] = []
@@ -288,6 +374,15 @@ class PriceWatchEngine:
                 title=best.title,
                 url=best.url,
                 in_stock=best.in_stock,
+            )
+        elif had_out_of_stock:
+            overall_status = CheckStatus.OUT_OF_STOCK
+            self.storage.record_snapshot(
+                watch_id=watch.id,
+                provider="search",
+                status=CheckStatus.OUT_OF_STOCK,
+                in_stock=False,
+                error_message="; ".join(errors[:3]) if errors else "Produto sem estoque nas lojas verificadas",
             )
         elif had_blocked and not all_offers:
             overall_status = CheckStatus.BLOCKED

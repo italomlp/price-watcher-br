@@ -394,20 +394,34 @@ class Storage:
         status: CheckStatus,
         price: Optional[Decimal] = None,
         title: Optional[str] = None,
+        clear_price: bool = False,
     ) -> None:
         now = _dt_to_str(utcnow())
         with self._conn() as conn:
-            conn.execute(
-                """
-                UPDATE discovered_urls
-                SET last_status = ?,
-                    last_price = COALESCE(?, last_price),
-                    title = COALESCE(?, title),
-                    last_checked_at = ?
-                WHERE id = ?
-                """,
-                (status.value, _dec_to_str(price), title, now, discovered_id),
-            )
+            if clear_price:
+                conn.execute(
+                    """
+                    UPDATE discovered_urls
+                    SET last_status = ?,
+                        last_price = NULL,
+                        title = COALESCE(?, title),
+                        last_checked_at = ?
+                    WHERE id = ?
+                    """,
+                    (status.value, title, now, discovered_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE discovered_urls
+                    SET last_status = ?,
+                        last_price = COALESCE(?, last_price),
+                        title = COALESCE(?, title),
+                        last_checked_at = ?
+                    WHERE id = ?
+                    """,
+                    (status.value, _dec_to_str(price), title, now, discovered_id),
+                )
 
     def toggle_discovered_url(
         self, discovered_id: int, enabled: Optional[bool] = None, pinned: Optional[bool] = None
